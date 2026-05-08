@@ -1,0 +1,26 @@
+{
+  "generated_at": "2026-04-08 15:16:39",
+  "counts": {
+    "img_words": 1200,
+    "class_words": 1200,
+    "method_words": 1500,
+    "property_words": 1500,
+    "string_words": 1500
+  },
+  "component_set_sizes": {
+    "PREFIX_A": 320,
+    "PREFIX_B": 320,
+    "MIDDLE_A": 320,
+    "MIDDLE_B": 320,
+    "SUFFIX_A": 320,
+    "SUFFIX_B": 320
+  },
+  "avoid_reuse_across_runs": true,
+  "previously_used_counts": {
+    "img": 1200,
+    "class": 1200,
+    "method": 1500,
+    "property": 1500,
+    "string": 1500
+  }
+}

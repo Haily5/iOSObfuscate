@@ -1,0 +1,6 @@
+.cache/
+.pycache_tmp
+
+.venv
+
+_samples
