@@ -583,7 +583,7 @@ def fill_change_for_symbol_rows(
     prefix_filters: Optional[Sequence[str]] = None,
 ) -> Tuple[int, int]:
     """
-    给 class/interface/method/property/protocol/enum/typedef/string 生成 change；
+    给 class/interface/category/method/property/protocol/enum/typedef/string 生成 change；
     前缀未命中的空项写 pass。
     返回：(generated_count, pass_count)
     """
@@ -595,6 +595,7 @@ def fill_change_for_symbol_rows(
     pools = {
         "class": iter(class_words),
         "interface": iter(class_words),
+        "category": iter(class_words),
         "method": iter(method_words),
         "property": iter(property_words),
         "protocol": iter(class_words),
@@ -612,7 +613,7 @@ def fill_change_for_symbol_rows(
         return ""
 
     for r in rows:
-        if r.type not in {"class", "interface", "method", "property", "protocol", "enum", "typedef", "string"}:
+        if r.type not in {"class", "interface", "category", "method", "property", "protocol", "enum", "typedef", "string"}:
             continue
         if (r.change or "").strip():
             continue
@@ -658,6 +659,39 @@ def build_symbol_map(
     return m
 
 
+def _category_change_name(name: str, change: str) -> str:
+    if "+" in change:
+        return change.split("+", 1)[1]
+    return change
+
+
+def build_category_map(
+    rows: Sequence[reader.MappingRow],
+    *,
+    prefix_filters: Optional[Sequence[str]] = None,
+) -> Dict[str, str]:
+    """
+    收集 ObjC category 名替换。支持两类 row：
+    - name=TaskReward, change=Foo
+    - name=SAStreamContainerKit+TaskReward, change=NewClass+Foo
+    """
+    filters = [x.strip() for x in (prefix_filters or []) if x.strip()]
+    m: Dict[str, str] = {}
+    for r in rows:
+        if r.type != "category":
+            continue
+        ch = (r.change or "").strip()
+        if not ch or ch.lower() == "pass":
+            continue
+        if filters and not any(f in r.name for f in filters):
+            continue
+        old = r.name.split("+", 1)[1] if "+" in r.name else r.name
+        new = _category_change_name(r.name, ch)
+        if old and new:
+            m.setdefault(old, new)
+    return m
+
+
 def build_method_map(
     rows: Sequence[reader.MappingRow],
     *,
@@ -665,6 +699,7 @@ def build_method_map(
 ) -> Dict[str, str]:
     """
     ObjC 方法：name/change 均为完整选择子，如 foo:bar:baz: 与 newA:newB:newC:。
+    @property 对应的 setter 会被 reader 去重掉，这里从 property 映射派生 setOld: -> setNew:。
     """
     filters = [x.strip() for x in (prefix_filters or []) if x.strip()]
     m: Dict[str, str] = {}
@@ -681,7 +716,48 @@ def build_method_map(
         if _selector_segment_count(r.name) != _selector_segment_count(ch):
             continue
         m[r.name] = ch
+    for r in rows:
+        ch = (r.change or "").strip()
+        if r.type != "property":
+            continue
+        if not ch or ch.lower() == "pass":
+            continue
+        if not _row_matches_prefix_filters(r, filters):
+            continue
+        old_setter = f"set{_upper_first(r.name)}:"
+        new_setter = f"set{_upper_first(ch)}:"
+        if old_setter != new_setter:
+            m.setdefault(old_setter, new_setter)
     return m
+
+
+_SETTER_IMPL_RE = re.compile(
+    r"(?m)[-+]\s*\([^)]*\)\s*set([A-Z][A-Za-z0-9_]*)\s*:\s*\([^)]*\)\s*([A-Za-z_]\w*)\s*\{(?P<body>.*?)(?=^\s*[-+]\s*\(|\Z)",
+    re.S,
+)
+
+
+def _infer_setter_method_map_from_text(text: str) -> Dict[str, str]:
+    """
+    兜底识别已经半混淆的 setter：
+    - (void)setOld:(T *)newName { _newName = newName; }
+    这种状态通常来自旧 property 行已被替换，而 setter selector 仍残留旧名。
+    """
+    out: Dict[str, str] = {}
+    for m in _SETTER_IMPL_RE.finditer(text):
+        suffix = m.group(1)
+        param = m.group(2)
+        body = m.group("body") or ""
+        if not param:
+            continue
+        assign_pat = re.compile(rf"\b_{re.escape(param)}\s*=\s*{re.escape(param)}\s*;")
+        if not assign_pat.search(body):
+            continue
+        old_setter = f"set{suffix}:"
+        new_setter = f"set{_upper_first(param)}:"
+        if old_setter != new_setter:
+            out.setdefault(old_setter, new_setter)
+    return out
 
 
 def build_property_name_set(
@@ -763,6 +839,37 @@ def unify_non_class_mapping_changes_by_name(rows: List[reader.MappingRow]) -> in
     return n
 
 
+def unify_class_interface_mapping_changes_by_name(rows: List[reader.MappingRow]) -> int:
+    """
+    同一个类名在 @interface / @implementation 中必须使用同一个 change。
+    否则菜单 7 的类符号替换和菜单 8 的文件名替换可能拿到不同目标名。
+    """
+    by_name: Dict[str, List[reader.MappingRow]] = {}
+    for r in rows:
+        if r.type not in {"class", "interface"}:
+            continue
+        by_name.setdefault(r.name, []).append(r)
+
+    n = 0
+    for _name, group in by_name.items():
+        if len(group) < 2:
+            continue
+        canonical = ""
+        for r in group:
+            ch = (r.change or "").strip()
+            if ch and ch.lower() != "pass":
+                canonical = ch
+                break
+        if not canonical:
+            continue
+        for r in group:
+            prev = (r.change or "").strip()
+            if prev != canonical:
+                r.change = canonical
+                n += 1
+    return n
+
+
 def build_string_map(
     rows: Sequence[reader.MappingRow],
     *,
@@ -788,6 +895,7 @@ def apply_symbol_replacements(
     symbol_map: Dict[str, str],
     *,
     method_map: Optional[Dict[str, str]] = None,
+    category_map: Optional[Dict[str, str]] = None,
     property_names: Optional[Set[str]] = None,
     ignore_names: Optional[Set[str]] = None,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
@@ -805,6 +913,17 @@ def apply_symbol_replacements(
     logs: List[ReplaceLog] = []
     prop_names = set(property_names or set())
     methods = dict(method_map or {})
+    categories = dict(category_map or {})
+    category_pat = re.compile(r"(@(?:interface|implementation)\s+[A-Za-z_]\w*\s*\(\s*)([A-Za-z_]\w*)(\s*\))")
+
+    if files:
+        for p in files:
+            try:
+                text = p.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            for old_setter, new_setter in _infer_setter_method_map_from_text(text).items():
+                methods.setdefault(old_setter, new_setter)
 
     for idx, p in enumerate(files, start=1):
         rel = p.relative_to(root).as_posix()
@@ -841,6 +960,27 @@ def apply_symbol_replacements(
         for ln, line in enumerate(lines, start=1):
             cur = line
             import_spans = _import_quoted_path_spans(cur)
+            if categories and ("@interface" in cur or "@implementation" in cur):
+                before_c = cur
+
+                def repl_category(m: Any) -> str:
+                    return f"{m.group(1)}{categories.get(m.group(2), m.group(2))}{m.group(3)}"
+
+                cur, ccnt = category_pat.subn(repl_category, cur)
+                if ccnt > 0 and cur != before_c:
+                    logs.append(
+                        ReplaceLog(
+                            rel,
+                            ln,
+                            "category",
+                            "(category)",
+                            "(category)",
+                            before_c.strip(),
+                            cur.strip(),
+                        )
+                    )
+                    changed = True
+                    import_spans = _import_quoted_path_spans(cur)
             # --- ObjC 方法（仅本文件相关映射 + 行级快速跳过）---
             if method_plan and _line_needs_method_rewrite(cur, method_needles):
                 before_m = cur
@@ -927,14 +1067,22 @@ def plan_code_file_renames(
     prefix_filters: Optional[Sequence[str]] = None,
 ) -> Dict[str, str]:
     """
-    从 class/interface 映射拿文件名映射：OldClass -> NewClass（change）。
+    从 class/interface/category 映射拿文件名映射：OldClass -> NewClass（change）。
     """
     filters = [x.strip() for x in (prefix_filters or []) if x.strip()]
+    generated_names = {
+        (r.change or "").strip()
+        for r in rows
+        if (r.change or "").strip() and (r.change or "").strip().lower() != "pass"
+    }
     out: Dict[str, str] = {}
     for r in rows:
-        if r.type not in {"class", "interface"}:
+        if r.type not in {"class", "interface", "category"}:
             continue
         if filters and not any(f in r.name for f in filters):
+            continue
+        # 已经是其它 mapping 生成出来的新名字时，不再作为 old name 参与下一轮改名。
+        if r.name in generated_names:
             continue
         ch = (r.change or "").strip()
         if not ch or ch.lower() == "pass":
@@ -943,10 +1091,60 @@ def plan_code_file_renames(
     return out
 
 
+def build_code_file_path_map(
+    rows: Sequence[reader.MappingRow],
+    file_map: Dict[str, str],
+    *,
+    prefix_filters: Optional[Sequence[str]] = None,
+) -> Dict[str, Set[str]]:
+    """
+    根据 mapping.path 生成文件改名路径表。只有 path 的文件 stem 与 mapping.name 完全相同的行
+    才能控制该文件名，避免同一文件里声明的辅助类把主文件改成自己的名字。
+    """
+    filters = [x.strip() for x in (prefix_filters or []) if x.strip()]
+    out: Dict[str, Set[str]] = {}
+    for r in rows:
+        if r.type not in {"class", "interface", "category"}:
+            continue
+        if filters and not any(f in r.name for f in filters):
+            continue
+        if r.name not in file_map:
+            continue
+        if Path(r.path).stem != r.name:
+            continue
+        out.setdefault(r.name, set()).add(r.path)
+    return out
+
+
+def _replace_import_filename_refs_once(text: str, file_map: Dict[str, str]) -> Tuple[str, int]:
+    if not file_map:
+        return text, 0
+    keys = sorted(file_map.keys(), key=len, reverse=True)
+    pat = re.compile(r'(["<])(' + "|".join(re.escape(k) for k in keys) + r')(\.(?:h|m|mm))([">])')
+
+    def repl(m: Any) -> str:
+        return f"{m.group(1)}{file_map.get(m.group(2), m.group(2))}{m.group(3)}{m.group(4)}"
+
+    return pat.subn(repl, text)
+
+
+def _replace_pbxproj_filename_refs_once(text: str, file_map: Dict[str, str]) -> Tuple[str, int]:
+    if not file_map:
+        return text, 0
+    keys = sorted(file_map.keys(), key=len, reverse=True)
+    pat = re.compile(r'(?<![A-Za-z0-9_+])(' + "|".join(re.escape(k) for k in keys) + r')(\.(?:h|m|mm))(?![A-Za-z0-9_])')
+
+    def repl(m: Any) -> str:
+        return f"{file_map.get(m.group(1), m.group(1))}{m.group(2)}"
+
+    return pat.subn(repl, text)
+
+
 def apply_code_file_renames(
     project_root: Path,
     file_map: Dict[str, str],
     *,
+    path_map: Optional[Dict[str, Set[str]]] = None,
     ignore_names: Optional[Set[str]] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> List[str]:
@@ -965,13 +1163,7 @@ def apply_code_file_renames(
         except Exception:
             continue
         old_text = text
-        for old, new in file_map.items():
-            # 必须捕获闭合引号/尖括号并在替换中写回，否则会变成 #import "Foo.h（丢尾引号）
-            text = re.sub(
-                rf'(["<]){re.escape(old)}(\.(?:h|m|mm))([">])',
-                rf"\1{new}\2\3",
-                text,
-            )
+        text, _ = _replace_import_filename_refs_once(text, file_map)
         if text != old_text:
             p.write_text(text, encoding="utf-8")
             logs.append(f"import-updated: {p.relative_to(root).as_posix()}")
@@ -980,17 +1172,45 @@ def apply_code_file_renames(
 
     # 2) 文件改名
     renames: List[Tuple[Path, Path]] = []
+    seen_old_paths: Set[Path] = set()
+    for old, rels in (path_map or {}).items():
+        new = file_map.get(old)
+        if not new:
+            continue
+        for rel in rels:
+            p = root / rel
+            if p.suffix.lower() not in CODE_EXTS:
+                continue
+            if p in seen_old_paths:
+                continue
+            seen_old_paths.add(p)
+            if not p.exists():
+                logs.append(f"skip-missing-file: {rel}")
+                if progress_cb:
+                    progress_cb(logs[-1])
+                continue
+            renames.append((p, p.with_name(new + p.suffix)))
+
     for p in code_files:
         stem = p.stem
         if stem in file_map:
+            if p in seen_old_paths:
+                continue
+            seen_old_paths.add(p)
             np = p.with_name(file_map[stem] + p.suffix)
             renames.append((p, np))
     # 先检查冲突
     for oldp, newp in renames:
         if newp.exists() and newp != oldp:
+            logs.append(f"skip-target-exists: {oldp.relative_to(root).as_posix()} -> {newp.relative_to(root).as_posix()}")
+            if progress_cb:
+                progress_cb(logs[-1])
             continue
-        oldp.rename(newp)
-        logs.append(f"file-renamed: {oldp.relative_to(root).as_posix()} -> {newp.relative_to(root).as_posix()}")
+        try:
+            oldp.rename(newp)
+            logs.append(f"file-renamed: {oldp.relative_to(root).as_posix()} -> {newp.relative_to(root).as_posix()}")
+        except OSError as e:
+            logs.append(f"skip-rename-error: {oldp.relative_to(root).as_posix()} -> {newp.relative_to(root).as_posix()} ({e})")
         if progress_cb:
             progress_cb(logs[-1])
 
@@ -1000,10 +1220,7 @@ def apply_code_file_renames(
         try:
             text = pbx.read_text(encoding="utf-8")
             old_text = text
-            for old, new in file_map.items():
-                text = text.replace(f"{old}.h", f"{new}.h")
-                text = text.replace(f"{old}.m", f"{new}.m")
-                text = text.replace(f"{old}.mm", f"{new}.mm")
+            text, _ = _replace_pbxproj_filename_refs_once(text, file_map)
             if text != old_text:
                 pbx.write_text(text, encoding="utf-8")
                 logs.append(f"pbxproj-updated: {pbx.relative_to(root).as_posix()}")
@@ -1011,6 +1228,75 @@ def apply_code_file_renames(
                     progress_cb(logs[-1])
         except Exception:
             pass
+    return logs
+
+
+def clean_unwanted_bundle_resource_refs(
+    project_root: Path,
+    *,
+    names: Optional[Set[str]] = None,
+) -> List[str]:
+    """
+    从 Xcode 工程里移除不应进入 Copy Bundle Resources 的文件引用。
+    默认只处理 README.md / Thumbs.db，不删除磁盘文件。
+    """
+    root = project_root.resolve()
+    targets = set(names or {"README.md", "Thumbs.db"})
+    logs: List[str] = []
+    if not targets:
+        return logs
+
+    for pbx in root.glob("*.xcodeproj/project.pbxproj"):
+        try:
+            lines = pbx.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            continue
+
+        build_ids: Set[str] = set()
+        file_ref_ids: Set[str] = set()
+        file_ref_names: Dict[str, str] = {}
+        for line in lines:
+            m_build = re.match(
+                r"\s*([A-F0-9]+)\s*/\*\s*(.*?)\s+in Resources\s*\*/\s*=\s*\{isa = PBXBuildFile; fileRef = ([A-F0-9]+)\s*/\*\s*(.*?)\s*\*/;",
+                line,
+            )
+            if m_build and m_build.group(4) in targets:
+                build_ids.add(m_build.group(1))
+                file_ref_ids.add(m_build.group(3))
+                file_ref_names[m_build.group(3)] = m_build.group(4)
+
+        for line in lines:
+            m_ref = re.match(r"\s*([A-F0-9]+)\s*/\*\s*(.*?)\s*\*/\s*=\s*\{isa = PBXFileReference;.*?path = (?:\"([^\"]+)\"|([^;]+));", line)
+            if m_ref and m_ref.group(2) in targets:
+                file_ref_ids.add(m_ref.group(1))
+                file_ref_names[m_ref.group(1)] = m_ref.group(2)
+
+        if not build_ids and not file_ref_ids:
+            continue
+
+        out: List[str] = []
+        removed = 0
+        for line in lines:
+            m_id = re.match(r"\s*([A-F0-9]+)\s*/\*", line)
+            cur_id = m_id.group(1) if m_id else ""
+            if cur_id in build_ids and "PBXBuildFile" in line:
+                removed += 1
+                continue
+            if cur_id in file_ref_ids and "PBXFileReference" in line:
+                removed += 1
+                continue
+            if cur_id in build_ids and " in Resources */," in line:
+                removed += 1
+                continue
+            if cur_id in file_ref_ids and " */," in line:
+                removed += 1
+                continue
+            out.append(line)
+
+        if removed:
+            pbx.write_text("\n".join(out) + "\n", encoding="utf-8")
+            names_str = ", ".join(sorted(set(file_ref_names.values()) or targets))
+            logs.append(f"bundle-resource-cleaned: {pbx.relative_to(root).as_posix()} ({names_str}, removed {removed} refs)")
     return logs
 
 
@@ -1139,4 +1425,3 @@ def strip_nslog_from_project(
             p.write_text(new_text, encoding="utf-8")
             out.append((rel, n))
     return out
-

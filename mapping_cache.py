@@ -23,7 +23,7 @@ import threading
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
 from reader import (
     MappingRow,
@@ -465,4 +465,48 @@ def query_by_change(project_root: Path, obfuscated_name: str) -> List[Dict[str, 
                         "row": r,
                     }
                 )
+    return results
+
+
+def query_by_name_or_change(project_root: Path, query: str) -> List[Dict[str, Any]]:
+    """
+    支持按原始 name 或混淆后 change 查询（只查当前项目 root 的最新快照）。
+    """
+    root = _norm_project_root(project_root)
+    q = (query or "").strip()
+    if not q:
+        return []
+    q_alt = f"\"{q}\"" if not (q.startswith("\"") and q.endswith("\"")) else q.strip("\"")
+
+    results: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, str, str]] = set()
+    for kind in (KIND_MEDIA, KIND_STRING, KIND_CODE, KIND_RESOURCE):
+        loaded = load(project_root, kind)
+        if loaded is None:
+            continue
+        rows, tab_path, updated_at, title, _has_change = loaded
+        for r in rows:
+            ch = (r.change or "").strip()
+            matched_by: List[str] = []
+            if r.name == q or r.name == q_alt:
+                matched_by.append("name")
+            if ch and (ch == q or ch == q_alt):
+                matched_by.append("change")
+            if not matched_by:
+                continue
+            key = (kind, r.type, r.name, r.path)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(
+                {
+                    "project_root": root,
+                    "kind": kind,
+                    "title": title,
+                    "tab_path": str(tab_path),
+                    "updated_at": updated_at,
+                    "matched_by": "/".join(matched_by),
+                    "row": r,
+                }
+            )
     return results

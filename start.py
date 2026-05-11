@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 import shutil
-from typing import List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from rich import box
 from rich.align import Align
@@ -210,7 +210,7 @@ def draw_main_menu() -> None:
     table.add_row("2", "加载配置  →  读取旧配置并拆分成 media/string/code（供后续混淆）")
     table.add_row("3", "生成词库  →  输出 img/class/method/property/string 到 obf_out")
     table.add_row("4", "资源扰动  →  非代码文件改 MD5 + 修改时间（批量）")
-    table.add_row("5", "资源改名  →  图片/音视频改名 + Contents.json + 可选代码调用替换")
+    table.add_row("5", "资源改名  →  图片/音视频/json 改名 + 代码/storyboard/xib/json 引用替换")
     table.add_row("6", "文案字符串混淆 → str.tab(strings) 的 change 替换代码明文 + 回写 .strings key")
     table.add_row(
         "7",
@@ -246,6 +246,165 @@ def _split_rows_for_tabs(rows: List[reader.MappingRow]):
     string_rows = [r for r in rows if r.source == "scan" and r.type == "strings"]
     code_rows = [r for r in rows if r.source == "clang"]
     return media_rows, string_rows, code_rows
+
+
+def _row_identity(r: reader.MappingRow) -> Tuple[str, str, str, str]:
+    return (r.type, r.name, r.path, r.source)
+
+
+def _build_change_indexes(rows: Sequence[reader.MappingRow]):
+    exact: Dict[Tuple[str, str, str, str], str] = {}
+    by_type_name: Dict[Tuple[str, str], str] = {}
+    ambiguous: Set[Tuple[str, str]] = set()
+
+    for r in rows:
+        ch = (r.change or "").strip()
+        if not ch:
+            continue
+        exact[_row_identity(r)] = ch
+        loose_key = (r.type, r.name)
+        if loose_key in by_type_name and by_type_name[loose_key] != ch:
+            ambiguous.add(loose_key)
+            continue
+        if loose_key not in ambiguous:
+            by_type_name[loose_key] = ch
+
+    for key in ambiguous:
+        by_type_name.pop(key, None)
+    return exact, by_type_name
+
+
+def _merge_changes_onto_current_rows(
+    current_rows: List[reader.MappingRow],
+    loaded_rows: Sequence[reader.MappingRow],
+) -> Tuple[int, List[reader.MappingRow]]:
+    """
+    以当前扫描出的 rows 为底稿，把旧配置中已有的 change 合并进来。
+    返回 (合并到的条数, 旧配置没有覆盖到的新增/空 change 行)。
+    """
+    exact, by_type_name = _build_change_indexes(loaded_rows)
+    applied = 0
+    new_missing: List[reader.MappingRow] = []
+
+    for r in current_rows:
+        ch = exact.get(_row_identity(r))
+        if ch is None:
+            ch = by_type_name.get((r.type, r.name))
+        if ch is not None:
+            if (r.change or "").strip() != ch:
+                r.change = ch
+            applied += 1
+        elif not (r.change or "").strip():
+            new_missing.append(r)
+
+    return applied, new_missing
+
+
+def _print_new_mapping_rows(title: str, rows: Sequence[reader.MappingRow]) -> None:
+    if not rows:
+        return
+    t = Table(title=title)
+    t.add_column("#", justify="right", style="dim")
+    t.add_column("type", style="cyan")
+    t.add_column("name", style="yellow")
+    t.add_column("path", style="dim")
+    for idx, r in enumerate(rows[:300], start=1):
+        t.add_row(str(idx), r.type, r.name, r.path)
+    if len(rows) > 300:
+        t.add_row("...", "...", f"... 共 {len(rows)} 条", "...")
+    console.print(t)
+
+
+def _refresh_media_mapping_from_current_project(
+    project_root: Path,
+    rows: List[reader.MappingRow],
+) -> Tuple[int, List[reader.MappingRow]]:
+    """
+    菜单 5 执行前轻量重扫资源，以当前工程文件为底稿，避免旧 mapping 漏掉新增/改名后的资源。
+    """
+    pfr = reader.ProjectFileReader(project_root)
+    paths = pfr.collect_extensions(reader.RESOURCE_EXTS)
+    scanned_rows = reader.build_resource_mapping_rows(pfr, paths)
+    current_media, _current_string, _current_code = _split_rows_for_tabs(scanned_rows)
+    applied, new_missing = _merge_changes_onto_current_rows(current_media, rows)
+    rows[:] = current_media
+    return applied, new_missing
+
+
+def _fill_category_file_mapping_rows(
+    project_root: Path,
+    rows: List[reader.MappingRow],
+    category_words: Sequence[str],
+    *,
+    prefix_filters: Optional[Sequence[str]] = None,
+    ignore_names: Optional[Set[str]] = None,
+) -> Tuple[int, int]:
+    """
+    菜单 8 专用：扫描 ``Class+Category.h/.m/.mm`` 文件，补齐文件名混淆 mapping。
+    name/change 使用完整文件 stem，例如 ``Foo+Private -> Abc+Def``。
+    """
+    filters = [x.strip() for x in (prefix_filters or []) if x.strip()]
+    code_suffixes = {".h", ".m", ".mm"}
+    class_changes: Dict[str, str] = {}
+    for r in rows:
+        if r.type not in {"class", "interface"}:
+            continue
+        ch = (r.change or "").strip()
+        if ch and ch.lower() != "pass":
+            class_changes.setdefault(r.name, ch)
+
+    existing: Dict[Tuple[str, str], reader.MappingRow] = {
+        (r.name, r.path): r for r in rows if r.type == "category"
+    }
+    used = {r.change for r in rows if (r.change or "").strip() and r.change.lower() != "pass"}
+    generated_names = set(used)
+    it = iter(category_words)
+
+    def next_word() -> str:
+        for w in it:
+            if w and w not in used:
+                used.add(w)
+                return w
+        return ""
+
+    added = 0
+    filled = 0
+    root = project_root.resolve()
+    for p in code_obfuscator.collect_code_files(project_root, ignore_names=ignore_names):
+        if p.suffix.lower() not in code_suffixes:
+            continue
+        stem = p.stem
+        if "+" not in stem:
+            continue
+        if stem in generated_names:
+            continue
+        if filters and not any(f in stem for f in filters):
+            continue
+        class_name, category_name = stem.split("+", 1)
+        if not class_name or not category_name:
+            continue
+        class_new = class_changes.get(class_name)
+        if not class_new:
+            continue
+        try:
+            rel = p.resolve().relative_to(root).as_posix()
+        except ValueError:
+            rel = p.as_posix()
+        row = existing.get((stem, rel))
+        if row is None:
+            row = reader.MappingRow(name=stem, path=rel, type="category", source="scan")
+            rows.append(row)
+            existing[(stem, rel)] = row
+            added += 1
+        if (row.change or "").strip():
+            continue
+        category_new = next_word()
+        if not category_new:
+            continue
+        row.change = f"{class_new}+{category_new}"
+        filled += 1
+
+    return added, filled
 
 
 def flow_read_project() -> None:
@@ -358,7 +517,6 @@ def flow_load_config() -> None:
             log_error(f"文件不存在：{tab}")
             return
         rows, title = mapping_cache.load_from_tab_file_with_title(tab)
-        mapping_cache.save(project_root, mapping_cache.KIND_CONFIG, rows, tab, title=title or "Obfuscate merged config")
         loaded = (rows, tab, "", title or "Obfuscate merged config", any((r.change or "").strip() for r in rows))
     else:
         log_error("来源无效。")
@@ -367,29 +525,74 @@ def flow_load_config() -> None:
     if not loaded:
         log_error("加载失败。")
         return
-    rows_all, tab_path, updated_at, title, _hc = loaded
-    media_rows, string_rows, code_rows = _split_rows_for_tabs(rows_all)
-    removed_dup = code_obfuscator.dedupe_non_class_rows_by_name(code_rows)
+    rows_all_loaded, tab_path, updated_at, title, _hc = loaded
+    media_rows_loaded, string_rows_loaded, code_rows_loaded = _split_rows_for_tabs(rows_all_loaded)
+    removed_dup = code_obfuscator.dedupe_non_class_rows_by_name(code_rows_loaded)
     if removed_dup > 0:
         console.print(f"[dim]code 去重：已移除 {removed_dup} 条非 class 重复 name 映射。[/dim]")
     stem = tab_path.name[:-4] if tab_path.name.endswith(".tab") else tab_path.name
-    media_path = tab_path.with_name(f"{stem}.media.tab")
-    string_path = tab_path.with_name(f"{stem}.string.tab")
-    code_path = tab_path.with_name(f"{stem}.code.tab")
-    mapping_cache.save(project_root, mapping_cache.KIND_MEDIA, media_rows, media_path, title=f"{title}#media")
-    mapping_cache.save(project_root, mapping_cache.KIND_STRING, string_rows, string_path, title=f"{title}#string")
-    mapping_cache.save(project_root, mapping_cache.KIND_CODE, code_rows, code_path, title=f"{title}#code")
+    default_media_path = tab_path.with_name(f"{stem}.media.tab")
+    default_string_path = tab_path.with_name(f"{stem}.string.tab")
+    default_code_path = tab_path.with_name(f"{stem}.code.tab")
+
+    current_media = mapping_cache.load(project_root, mapping_cache.KIND_MEDIA)
+    current_string = mapping_cache.load(project_root, mapping_cache.KIND_STRING)
+    current_code = mapping_cache.load(project_root, mapping_cache.KIND_CODE)
+    has_current_scan = bool(current_media or current_string or current_code)
+
+    media_rows = list(current_media[0]) if current_media else media_rows_loaded
+    string_rows = list(current_string[0]) if current_string else string_rows_loaded
+    code_rows = list(current_code[0]) if current_code else code_rows_loaded
+
+    media_path = current_media[1] if current_media else default_media_path
+    string_path = current_string[1] if current_string else default_string_path
+    code_path = current_code[1] if current_code else default_code_path
+    media_title = current_media[3] if current_media else f"{title}#media"
+    string_title = current_string[3] if current_string else f"{title}#string"
+    code_title = current_code[3] if current_code else f"{title}#code"
+
+    media_applied = string_applied = code_applied = 0
+    new_media: List[reader.MappingRow] = []
+    new_string: List[reader.MappingRow] = []
+    new_code: List[reader.MappingRow] = []
+    if has_current_scan:
+        media_applied, new_media = _merge_changes_onto_current_rows(media_rows, media_rows_loaded)
+        string_applied, new_string = _merge_changes_onto_current_rows(string_rows, string_rows_loaded)
+        code_applied, new_code = _merge_changes_onto_current_rows(code_rows, code_rows_loaded)
+        media_need_value = {"imageset", "image", "mp3", "mp4", "json"}
+        code_need_value = {"class", "interface", "method", "property", "protocol", "enum", "typedef", "string"}
+        new_media = [r for r in new_media if r.type in media_need_value]
+        new_string = [r for r in new_string if r.type == "strings"]
+        new_code = [r for r in new_code if r.type in code_need_value]
+
+    removed_current_dup = code_obfuscator.dedupe_non_class_rows_by_name(code_rows)
+    if removed_current_dup > 0:
+        console.print(f"[dim]当前 code 去重：已移除 {removed_current_dup} 条非 class 重复 name 映射。[/dim]")
+
+    mapping_cache.save(project_root, mapping_cache.KIND_MEDIA, media_rows, media_path, title=media_title or f"{title}#media")
+    mapping_cache.save(project_root, mapping_cache.KIND_STRING, string_rows, string_path, title=string_title or f"{title}#string")
+    mapping_cache.save(project_root, mapping_cache.KIND_CODE, code_rows, code_path, title=code_title or f"{title}#code")
+    _sync_config_from_split_mappings(project_root)
+    merged_cfg = mapping_cache.load(project_root, mapping_cache.KIND_CONFIG)
+    rows_all = list(media_rows) + list(string_rows) + list(code_rows)
+    cfg_path = merged_cfg[1] if merged_cfg else tab_path
 
     console.print(
         Panel.fit(
             f"[bold green]配置加载完成[/bold green]\n"
-            f"config: {tab_path}\nmedia: {len(media_rows)}\nstring: {len(string_rows)}\ncode: {len(code_rows)}",
+            f"config: {cfg_path}\n"
+            f"media: {len(media_rows)}\nstring: {len(string_rows)}\ncode: {len(code_rows)}\n"
+            f"旧配置已合并: media {media_applied} / string {string_applied} / code {code_applied}\n"
+            f"新增待补 value: media {len(new_media)} / string {len(new_string)} / code {len(new_code)}",
             title="完成",
             border_style="green",
         )
     )
+    _print_new_mapping_rows("新增 media mapping（旧配置无 value，菜单 5 执行前会补齐）", new_media)
+    _print_new_mapping_rows("新增 string mapping（旧配置无 value，菜单 6 执行前会补齐）", new_string)
+    _print_new_mapping_rows("新增 code mapping（旧配置无 value，菜单 7/8 执行前会补齐）", new_code)
     # 按要求：加载完成后打印该配置的所有 mapping
-    t_all = Table(title="已加载配置 - 全量 Mapping")
+    t_all = Table(title="已加载并合并后的全量 Mapping")
     t_all.add_column("#", justify="right", style="dim")
     t_all.add_column("name", style="yellow")
     t_all.add_column("path", style="dim")
@@ -702,6 +905,16 @@ def flow_rename_media_assets() -> None:
     str_rows, str_tab, _str_updated, str_title, _str_has_change = str_loaded
     code_rows, code_tab, _code_updated, code_title, _code_has_change = code_loaded
 
+    media_applied, new_media_rows = _refresh_media_mapping_from_current_project(project_root, str_rows)
+    reader.write_mapping_tab(str_tab, str_rows, title=str_title or "Resource mapping")
+    mapping_cache.save(project_root, mapping_cache.KIND_MEDIA, str_rows, str_tab, title=str_title or "Resource mapping")
+    _sync_config_from_split_mappings(project_root)
+    if new_media_rows:
+        console.print(
+            f"[dim]已重扫当前资源并合并旧 change：命中 {media_applied} 条，新增/缺 value {len(new_media_rows)} 条。[/dim]"
+        )
+        _print_new_mapping_rows("当前工程新增/缺少 value 的 media mapping（菜单 5 执行前会补齐）", new_media_rows)
+
     prefix_input = normalize_path_string(
         console.input(
             "[bold cyan]可选：仅改包含这些前缀的名字（空格分割，留空=全部）：[/bold cyan] "
@@ -711,7 +924,7 @@ def flow_rename_media_assets() -> None:
         return
     prefix_filters = [x for x in prefix_input.split() if x]
 
-    media_types = {"imageset", "image", "mp3", "mp4"}
+    media_types = {"imageset", "image", "mp3", "mp4", "json"}
     media_targets = [r for r in str_rows if r.type in media_types]
     matched_targets = [
         r
@@ -758,7 +971,7 @@ def flow_rename_media_assets() -> None:
         str_rows, prefix_filters=prefix_filters
     )
     if missing:
-        tt_missing = Table(title="缺少 change 的映射")
+        tt_missing = Table(title="新增/缺少 value 的媒体 mapping（执行前需补齐）")
         tt_missing.add_column("type", style="cyan")
         tt_missing.add_column("name", style="yellow")
         tt_missing.add_column("path", style="dim")
@@ -770,8 +983,10 @@ def flow_rename_media_assets() -> None:
 
         # 现场生成 change：仅允许填充空 change，不修改已有 change
         opt = console.input(
-            "[bold cyan]change 为空。输入 g=生成缺失, r=重新生成(仅当全部为空), s=单个生成, q=退出：[/bold cyan] "
+            "[bold cyan]change 为空。回车/g=生成缺失, r=重新生成(仅当全部为空), s=单个生成, q=退出：[/bold cyan] "
         ).strip().lower()
+        if opt == "":
+            opt = "g"
         if opt == "q":
             return
 
@@ -877,7 +1092,7 @@ def flow_rename_media_assets() -> None:
         rows=str_rows,
         tab_path=str_tab,
         title=str_title or "Resource mapping",
-        target_types={"imageset", "image", "mp3", "mp4"},
+        target_types={"imageset", "image", "mp3", "mp4", "json"},
         table_title="资源改名预览（可删除条目）",
         show_hex_preview=False,
         prefix_filters=prefix_filters,
@@ -893,15 +1108,100 @@ def flow_rename_media_assets() -> None:
         log_error("无可执行改名项（可能都被设为 pass）。")
         return
 
-    # 代码替换映射：所有资源名都纳入（不仅限 imageNamed / 宏）
-    symbol_map_all = {it.old_name: it.new_name for it in plan}
-    symbol_map_image_calls = {it.old_name: it.new_name for it in plan if it.typ in {"imageset", "image"}}
+    non_json_plan = [it for it in plan if it.typ != "json"]
+    json_plan = [it for it in plan if it.typ == "json"]
 
-    media_renamer.apply_media_renames(project_root, plan)
-    console.print(f"[green]资源改名完成，共 {len(plan)} 条。[/green]")
+    rename_logs = media_renamer.apply_media_renames(project_root, non_json_plan)
+    for lg in rename_logs:
+        if lg.startswith("skip-"):
+            console.print(f"[yellow]{lg}[/yellow]")
+        else:
+            console.print(f"[dim]{lg}[/dim]")
+    skipped = sum(1 for lg in rename_logs if lg.startswith("skip-"))
+    non_json_done_plan = _filter_plan_by_rename_logs(project_root, non_json_plan, rename_logs)
+    console.print(
+        f"[green]图片/音视频资源改名完成，计划 {len(non_json_plan)} 条，跳过 {skipped} 条，可替换引用 {len(non_json_done_plan)} 条。[/green]"
+    )
+    pbx_media_logs = media_renamer.replace_xcode_resource_file_refs(project_root, non_json_done_plan)
+    for lg in pbx_media_logs:
+        console.print(f"[dim]{lg}[/dim]")
+
+    # 先替换图片/音视频资源名：落到代码、storyboard/xib、json。
+    symbol_map_all = {it.old_name: it.new_name for it in non_json_done_plan}
+    symbol_map_image_calls = {it.old_name: it.new_name for it in non_json_done_plan if it.typ in {"imageset", "image"}}
+
+    ib_files_total = len(media_renamer.collect_interface_builder_files(project_root))
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        TimeElapsedColumn(),
+        console=console,
+        transient=False,
+    ) as progress:
+        t_ib = progress.add_task("替换 storyboard/xib 资源引用", total=max(1, ib_files_total))
+
+        def _ib_progress_cb(stage: str, cur: int, total: int, rel: str) -> None:
+            if stage == "replace-ib":
+                progress.update(
+                    t_ib,
+                    total=max(1, total),
+                    completed=cur,
+                    description="替换 storyboard/xib 资源引用",
+                )
+
+        ib_logs = media_renamer.replace_interface_builder_resource_refs(
+            project_root,
+            non_json_done_plan,
+            progress_cb=_ib_progress_cb,
+        )
+    for i, lg in enumerate(ib_logs[:300], start=1):
+        console.print(
+            f"[dim][{i}/{len(ib_logs)}][/dim] [cyan]{lg.rule}[/cyan] "
+            f"[white]{lg.file}:{lg.line}[/white] [yellow]{lg.old_name}[/yellow] -> [green]{lg.new_name}[/green]"
+        )
+    if len(ib_logs) > 300:
+        console.print(f"[dim]storyboard/xib 资源引用替换日志过多，仅展示前 300 条，共 {len(ib_logs)} 条。[/dim]")
+    console.print(f"[green]storyboard/xib 资源引用替换完成：{len(ib_logs)} 条。[/green]")
+
+    json_files_total = len(media_renamer.collect_json_files(project_root))
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        TimeElapsedColumn(),
+        console=console,
+        transient=False,
+    ) as progress:
+        t_json_refs = progress.add_task("替换 json 内图片/资源引用", total=max(1, json_files_total))
+
+        def _json_progress_cb(stage: str, cur: int, total: int, rel: str) -> None:
+            if stage == "replace-json":
+                progress.update(
+                    t_json_refs,
+                    total=max(1, total),
+                    completed=cur,
+                    description="替换 json 内图片/资源引用",
+                )
+
+        json_ref_logs = media_renamer.replace_json_resource_refs(
+            project_root,
+            non_json_done_plan,
+            progress_cb=_json_progress_cb,
+        )
+    for i, lg in enumerate(json_ref_logs[:300], start=1):
+        console.print(
+            f"[dim][{i}/{len(json_ref_logs)}][/dim] [cyan]{lg.rule}[/cyan] "
+            f"[white]{lg.file}:{lg.line}[/white] [yellow]{lg.old_name}[/yellow] -> [green]{lg.new_name}[/green]"
+        )
+    if len(json_ref_logs) > 300:
+        console.print(f"[dim]json 资源引用替换日志过多，仅展示前 300 条，共 {len(json_ref_logs)} 条。[/dim]")
+    console.print(f"[green]json 内图片/资源引用替换完成：{len(json_ref_logs)} 条。[/green]")
 
     # 可选代码替换
-    yes_code = console.input("[bold cyan]是否继续修改代码中的资源调用？(yes/no)：[/bold cyan] ").strip().lower()
+    yes_code = console.input("[bold cyan]是否继续修改代码中的资源/json调用？(yes/no)：[/bold cyan] ").strip().lower()
     if yes_code != "yes":
         return
 
@@ -967,6 +1267,69 @@ def flow_rename_media_assets() -> None:
         console.print(tt)
 
     console.print(f"[green]代码替换完成：调用替换 {len(method_logs)} 条，普通字符串替换 {len(plain_logs)} 条。[/green]")
+
+    if json_plan:
+        json_code_map = {it.old_name: it.new_name for it in json_plan}
+        for it in json_plan:
+            old_stem = Path(it.old_name).stem
+            new_stem = Path(it.new_name).stem
+            if old_stem and new_stem:
+                json_code_map.setdefault(old_stem, new_stem)
+        json_rename_logs = media_renamer.apply_media_renames(project_root, json_plan)
+        for lg in json_rename_logs:
+            if lg.startswith("skip-"):
+                console.print(f"[yellow]{lg}[/yellow]")
+            else:
+                console.print(f"[dim]{lg}[/dim]")
+        json_done_plan = _filter_plan_by_rename_logs(project_root, json_plan, json_rename_logs)
+        pbx_json_logs = media_renamer.replace_xcode_resource_file_refs(project_root, json_done_plan)
+        for lg in pbx_json_logs:
+            console.print(f"[dim]{lg}[/dim]")
+        json_code_map = {it.old_name: it.new_name for it in json_done_plan}
+        for it in json_done_plan:
+            old_stem = Path(it.old_name).stem
+            new_stem = Path(it.new_name).stem
+            if old_stem and new_stem:
+                json_code_map.setdefault(old_stem, new_stem)
+        code_files_total = len(media_renamer.collect_code_files(project_root))
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total}"),
+            TimeElapsedColumn(),
+            console=console,
+            transient=False,
+        ) as progress:
+            t_json_code = progress.add_task("替换代码中的 json 文件名引用", total=max(1, code_files_total))
+
+            def _json_code_progress_cb(stage: str, cur: int, total: int, rel: str) -> None:
+                if stage == "replace-combined":
+                    progress.update(
+                        t_json_code,
+                        total=max(1, total),
+                        completed=cur,
+                        description="替换代码中的 json 文件名引用",
+                    )
+
+            _json_method_logs, json_plain_logs = media_renamer.replace_media_code_refs_combined(
+                project_root,
+                symbol_map_image_calls={},
+                symbol_map_all=json_code_map,
+                extra_macros=[],
+                progress_cb=_json_code_progress_cb,
+            )
+        for i, lg in enumerate(json_plain_logs[:300], start=1):
+            console.print(
+                f"[dim][{i}/{len(json_plain_logs)}][/dim] [cyan]{lg.rule}[/cyan] "
+                f"[white]{lg.file}:{lg.line}[/white] [yellow]{lg.old_name}[/yellow] -> [green]{lg.new_name}[/green]"
+            )
+        if len(json_plain_logs) > 300:
+            console.print(f"[dim]json 文件名代码引用替换日志过多，仅展示前 300 条，共 {len(json_plain_logs)} 条。[/dim]")
+        skipped_json = sum(1 for lg in json_rename_logs if lg.startswith("skip-"))
+        console.print(
+            f"[green]json 文件改名完成：计划 {len(json_plan)} 条，跳过 {skipped_json} 条；代码引用替换 {len(json_plain_logs)} 条。[/green]"
+        )
 
 
 def flow_obfuscate_string_resources() -> None:
@@ -1036,7 +1399,7 @@ def flow_obfuscate_string_resources() -> None:
     targets = matched_targets
     missing = [r for r in targets if not (r.change or "").strip()]
     if missing:
-        tmis = Table(title="strings 映射缺少 change")
+        tmis = Table(title="新增/缺少 value 的 strings mapping（执行前需补齐）")
         tmis.add_column("name", style="yellow")
         tmis.add_column("path", style="dim")
         for r in missing[:300]:
@@ -1045,8 +1408,10 @@ def flow_obfuscate_string_resources() -> None:
             tmis.add_row("...", f"... 共 {len(missing)} 条")
         console.print(tmis)
         opt = console.input(
-            "[bold cyan]change 为空。输入 g=生成缺失, r=重新生成(仅当全部为空), s=单个生成, q=退出：[/bold cyan] "
+            "[bold cyan]change 为空。回车/g=生成缺失, r=重新生成(仅当全部为空), s=单个生成, q=退出：[/bold cyan] "
         ).strip().lower()
+        if opt == "":
+            opt = "g"
         if opt == "q":
             return
 
@@ -1549,6 +1914,34 @@ def _load_wordbank_triplet(project_root: Path) -> Tuple[List[str], List[str], Li
     )
 
 
+def _filter_plan_by_rename_logs(
+    project_root: Path,
+    plan: Sequence[media_renamer.RenamePlan],
+    logs: Sequence[str],
+) -> List[media_renamer.RenamePlan]:
+    """
+    只保留实际已经改名成功、或目标文件已存在的计划，避免源文件缺失时先把代码引用改走。
+    """
+    root = project_root.resolve()
+    ok_new_rels: Set[str] = set()
+    ok_new_names: Set[str] = set()
+    for lg in logs:
+        if not (lg.startswith("renamed: ") or lg.startswith("skip-target-exists: ")):
+            continue
+        if " -> " not in lg:
+            continue
+        new_rel = lg.rsplit(" -> ", 1)[1].strip()
+        ok_new_rels.add(new_rel)
+        ok_new_names.add(Path(new_rel).name)
+
+    out: List[media_renamer.RenamePlan] = []
+    for it in plan:
+        new_rel = (root / it.rel_path).with_name(it.new_name).relative_to(root).as_posix()
+        if new_rel in ok_new_rels or it.new_name in ok_new_names or (root / new_rel).exists():
+            out.append(it)
+    return out
+
+
 def flow_obfuscate_code_symbols() -> None:
     """
     菜单 7：代码混淆（mapping 中 class/interface/method/property/protocol/enum/typedef/string 全类型；
@@ -1577,6 +1970,7 @@ def flow_obfuscate_code_symbols() -> None:
     code_target_types = {
         "class",
         "interface",
+        "category",
         "method",
         "property",
         "protocol",
@@ -1600,6 +1994,12 @@ def flow_obfuscate_code_symbols() -> None:
         )
         return
 
+    missing_before_fill = [r for r in matched_targets if not (r.change or "").strip()]
+    _print_new_mapping_rows(
+        "新增/缺少 value 的 code mapping（执行前将自动补齐）",
+        missing_before_fill,
+    )
+
     class_words, method_words, prop_words, string_words = _load_wordbank_triplet(project_root)
     generated, marked_pass = code_obfuscator.fill_change_for_symbol_rows(
         rows,
@@ -1613,6 +2013,15 @@ def flow_obfuscate_code_symbols() -> None:
         reader.write_mapping_tab(code_tab, rows, title=title or "Code mapping")
         mapping_cache.save(project_root, mapping_cache.KIND_CODE, rows, code_tab, title=title or "Code mapping")
         _sync_config_from_split_mappings(project_root)
+        if generated:
+            console.print(f"[dim]已在执行前自动补齐 {generated} 条 code mapping 的 value。[/dim]")
+
+    unified_class = code_obfuscator.unify_class_interface_mapping_changes_by_name(rows)
+    if unified_class > 0:
+        reader.write_mapping_tab(code_tab, rows, title=title or "Code mapping")
+        mapping_cache.save(project_root, mapping_cache.KIND_CODE, rows, code_tab, title=title or "Code mapping")
+        _sync_config_from_split_mappings(project_root)
+        console.print(f"[dim]已统一 {unified_class} 条 class/interface 映射的 value（并写回 code.tab）。[/dim]")
 
     unified = code_obfuscator.unify_non_class_mapping_changes_by_name(rows)
     if unified > 0:
@@ -1628,7 +2037,7 @@ def flow_obfuscate_code_symbols() -> None:
         tab_path=code_tab,
         title=title or "Code mapping",
         target_types=code_target_types,
-        table_title="代码混淆预览（class/interface/method/property/protocol/enum/typedef/string，可删除条目）",
+        table_title="代码混淆预览（class/interface/category/method/property/protocol/enum/typedef/string，可删除条目）",
         show_hex_preview=False,
         prefix_filters=prefix_filters,
         hex_preview_types={"string"},
@@ -1637,6 +2046,7 @@ def flow_obfuscate_code_symbols() -> None:
 
     symbol_map = code_obfuscator.build_symbol_map(rows, prefix_filters=prefix_filters)
     method_map = code_obfuscator.build_method_map(rows, prefix_filters=prefix_filters)
+    category_map = code_obfuscator.build_category_map(rows, prefix_filters=prefix_filters)
     property_names = code_obfuscator.build_property_name_set(rows, prefix_filters=prefix_filters)
 
     files = code_obfuscator.collect_code_files(project_root, ignore_names=ignore if ignore else None)
@@ -1658,6 +2068,7 @@ def flow_obfuscate_code_symbols() -> None:
             project_root,
             symbol_map,
             method_map=method_map,
+            category_map=category_map,
             property_names=property_names,
             ignore_names=ignore if ignore else None,
             progress_cb=cb,
@@ -1705,11 +2116,18 @@ def flow_rename_code_files() -> None:
         )
         return
 
+    missing_before_fill = [r for r in matched_targets if not (r.change or "").strip()]
+    _print_new_mapping_rows(
+        "新增/缺少 value 的 class/interface mapping（执行前将自动补齐）",
+        missing_before_fill,
+    )
+
     class_words, _, _, _ = _load_wordbank_triplet(project_root)
     # 填充 class/interface 的空 change
     dummy_rows = class_targets
     used = {r.change for r in rows if (r.change or "").strip() and r.change.lower() != "pass"}
     it = iter(class_words)
+    filled_count = 0
     for r in dummy_rows:
         if (r.change or "").strip():
             continue
@@ -1720,10 +2138,35 @@ def flow_rename_code_files() -> None:
             if w and w not in used:
                 used.add(w)
                 r.change = w
+                filled_count += 1
                 break
     reader.write_mapping_tab(code_tab, rows, title=title or "Code mapping")
     mapping_cache.save(project_root, mapping_cache.KIND_CODE, rows, code_tab, title=title or "Code mapping")
     _sync_config_from_split_mappings(project_root)
+    if filled_count:
+        console.print(f"[dim]已在执行前自动补齐 {filled_count} 条 class/interface mapping 的 value。[/dim]")
+
+    unified_class = code_obfuscator.unify_class_interface_mapping_changes_by_name(rows)
+    if unified_class > 0:
+        reader.write_mapping_tab(code_tab, rows, title=title or "Code mapping")
+        mapping_cache.save(project_root, mapping_cache.KIND_CODE, rows, code_tab, title=title or "Code mapping")
+        _sync_config_from_split_mappings(project_root)
+        console.print(f"[dim]已统一 {unified_class} 条 class/interface 映射的 value（并写回 code.tab）。[/dim]")
+
+    category_added, category_filled = _fill_category_file_mapping_rows(
+        project_root,
+        rows,
+        class_words,
+        prefix_filters=prefix_filters,
+        ignore_names=ignore if ignore else None,
+    )
+    if category_added or category_filled:
+        reader.write_mapping_tab(code_tab, rows, title=title or "Code mapping")
+        mapping_cache.save(project_root, mapping_cache.KIND_CODE, rows, code_tab, title=title or "Code mapping")
+        _sync_config_from_split_mappings(project_root)
+        console.print(
+            f"[dim]已补齐 category 文件名 mapping：新增 {category_added} 条，生成 value {category_filled} 条。[/dim]"
+        )
 
     if not _preview_and_prune_mapping_rows(
         project_root,
@@ -1731,8 +2174,8 @@ def flow_rename_code_files() -> None:
         rows=rows,
         tab_path=code_tab,
         title=title or "Code mapping",
-        target_types={"class", "interface"},
-        table_title="代码文件名替换预览（可删除条目）",
+        target_types={"class", "interface", "category"},
+        table_title="代码文件名替换预览（class/interface/category，可删除条目）",
         show_hex_preview=False,
         prefix_filters=prefix_filters,
     ):
@@ -1752,10 +2195,27 @@ def flow_rename_code_files() -> None:
         )
         return
 
-    logs = code_obfuscator.apply_code_file_renames(project_root, file_map, ignore_names=ignore if ignore else None)
+    path_map = code_obfuscator.build_code_file_path_map(
+        rows,
+        file_map,
+        prefix_filters=prefix_filters,
+    )
+
+    logs = code_obfuscator.apply_code_file_renames(
+        project_root,
+        file_map,
+        path_map=path_map,
+        ignore_names=ignore if ignore else None,
+    )
     for i, lg in enumerate(logs[:800], start=1):
         console.print(f"[dim][{i}/{len(logs)}][/dim] [cyan]rename[/cyan] {lg}")
     console.print(f"[green]代码文件名替换完成：{len(logs)} 条日志。[/green]")
+
+    clean_logs = code_obfuscator.clean_unwanted_bundle_resource_refs(project_root)
+    for i, lg in enumerate(clean_logs, start=1):
+        console.print(f"[dim][clean {i}/{len(clean_logs)}][/dim] [cyan]resource-clean[/cyan] {lg}")
+    if clean_logs:
+        console.print(f"[green]已清理 README.md / Thumbs.db 的资源引用：{len(clean_logs)} 条。[/green]")
 
     # 支持“生成新 code.tab”命名
     out_dir = reader.resolve_default_output_dir(project_root, None)
@@ -1801,7 +2261,7 @@ def flow_one_click_all() -> None:
         rows=media_rows,
         tab_path=media_loaded[1],
         title=media_loaded[3] or "Media mapping",
-        target_types={"imageset", "image", "mp3", "mp4"},
+        target_types={"imageset", "image", "mp3", "mp4", "json"},
         table_title="一键前预览：media（可删除条目）",
         show_hex_preview=False,
     ):
@@ -1836,7 +2296,7 @@ def flow_one_click_all() -> None:
                 return True
         return False
 
-    if _has_empty(media_rows, {"imageset", "image", "mp3", "mp4"}) or _has_empty(string_rows, {"strings"}) or _has_empty(code_rows, {"class", "interface", "method", "property", "protocol", "enum", "typedef", "string"}):
+    if _has_empty(media_rows, {"imageset", "image", "mp3", "mp4", "json"}) or _has_empty(string_rows, {"strings"}) or _has_empty(code_rows, {"class", "interface", "method", "property", "protocol", "enum", "typedef", "string"}):
         log_error("存在空 change，无法一键替换。请先补齐 change（可用菜单5/6/7/8/c）。")
         return
 
@@ -1844,7 +2304,34 @@ def flow_one_click_all() -> None:
     resource_mutator.mutate_resources_md5_and_mtime(project_root)
     # 5
     plan, _ = media_renamer.build_media_rename_plan_from_change(media_rows)
-    media_renamer.apply_media_renames(project_root, plan)
+    non_json_plan = [it for it in plan if it.typ != "json"]
+    json_plan = [it for it in plan if it.typ == "json"]
+    non_json_logs = media_renamer.apply_media_renames(project_root, non_json_plan)
+    non_json_done_plan = _filter_plan_by_rename_logs(project_root, non_json_plan, non_json_logs)
+    media_renamer.replace_xcode_resource_file_refs(project_root, non_json_done_plan)
+    media_renamer.replace_interface_builder_resource_refs(project_root, non_json_done_plan)
+    media_renamer.replace_json_resource_refs(project_root, non_json_done_plan)
+    media_renamer.replace_media_code_refs_combined(
+        project_root,
+        symbol_map_image_calls={it.old_name: it.new_name for it in non_json_done_plan if it.typ in {"imageset", "image"}},
+        symbol_map_all={it.old_name: it.new_name for it in non_json_done_plan},
+        extra_macros=[],
+    )
+    json_rename_logs = media_renamer.apply_media_renames(project_root, json_plan)
+    json_done_plan = _filter_plan_by_rename_logs(project_root, json_plan, json_rename_logs)
+    media_renamer.replace_xcode_resource_file_refs(project_root, json_done_plan)
+    json_code_map = {it.old_name: it.new_name for it in json_done_plan}
+    for it in json_done_plan:
+        old_stem = Path(it.old_name).stem
+        new_stem = Path(it.new_name).stem
+        if old_stem and new_stem:
+            json_code_map.setdefault(old_stem, new_stem)
+    media_renamer.replace_media_code_refs_combined(
+        project_root,
+        symbol_map_image_calls={},
+        symbol_map_all=json_code_map,
+        extra_macros=[],
+    )
     # 6（文案明文；16 进制请主菜单 s 单独执行）
     sm = {r.name: r.change for r in string_rows if r.type == "strings" and (r.change or "").strip().lower() != "pass"}
     media_renamer.replace_strings_file_keys(project_root, string_rows)
@@ -1857,6 +2344,7 @@ def flow_one_click_all() -> None:
     # 8
     fmap = code_obfuscator.plan_code_file_renames(code_rows)
     code_obfuscator.apply_code_file_renames(project_root, fmap)
+    code_obfuscator.clean_unwanted_bundle_resource_refs(project_root)
 
     console.print(
         "[bold green]一键替换执行完成（4/5/6/7/8）。"
@@ -1866,7 +2354,7 @@ def flow_one_click_all() -> None:
 
 def flow_query_mapping() -> None:
     """
-    菜单 c：按混淆后名字反查。
+    菜单 c：按原始名字或混淆后名字查询。
     """
     log_banner_sub("ⓒ mapping 查询")
     project_root = ask_project_root()
@@ -1878,16 +2366,17 @@ def flow_query_mapping() -> None:
 
     while True:
         q = normalize_path_string(
-            console.input("[bold cyan]输入混淆后名字进行查询（q 退出）：[/bold cyan] ").strip()
+            console.input("[bold cyan]输入原始名字或混淆后名字进行查询（q 退出）：[/bold cyan] ").strip()
         )
         if q.lower() == "q":
             break
-        results = mapping_cache.query_by_change(project_root, q)
+        results = mapping_cache.query_by_name_or_change(project_root, q)
         if not results:
             console.print("[yellow]未查询到结果。[/yellow]")
             continue
         t = Table(title=f"查询结果：{q}")
         t.add_column("#", justify="right", style="dim")
+        t.add_column("match", style="cyan")
         t.add_column("kind", style="cyan")
         t.add_column("title", style="green")
         t.add_column("tab", style="dim")
@@ -1899,6 +2388,7 @@ def flow_query_mapping() -> None:
             r = item["row"]
             t.add_row(
                 str(idx),
+                item.get("matched_by", ""),
                 item["kind"],
                 item.get("title", ""),
                 item.get("tab_path", ""),

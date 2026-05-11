@@ -16,8 +16,11 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 import reader
 
 MEDIA_FILE_TYPES = {"image", "mp3", "mp4"}
+RENAMABLE_FILE_TYPES = MEDIA_FILE_TYPES | {"json"}
 MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".mp3", ".mp4"}
 CODE_EXTS = {".h", ".m", ".mm", ".pch"}
+INTERFACE_BUILDER_EXTS = {".storyboard", ".xib"}
+JSON_EXTS = {".json"}
 
 # 提取 ObjC 字符串字面量 @"..." 中的内容（不含引号内的转义细节，足够用于资源名匹配）
 _OBJC_AT_STRING_CONTENT = re.compile(r'@"([^"]*)"')
@@ -73,6 +76,47 @@ def collect_code_files(project_root: Path, ignore_names: Optional[Set[str]] = No
     return out
 
 
+def collect_interface_builder_files(project_root: Path, ignore_names: Optional[Set[str]] = None) -> List[Path]:
+    """
+    收集项目下所有 Interface Builder 文件（.storyboard/.xib）。
+    """
+    root = project_root.resolve()
+    skip = reader.merged_ignore_names(list(ignore_names or []))
+    out: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+        dirnames[:] = [d for d in dirnames if d not in skip and not d.startswith(".") and not d.endswith(".framework")]
+        for fn in filenames:
+            if fn in skip:
+                continue
+            p = Path(dirpath) / fn
+            if p.suffix.lower() in INTERFACE_BUILDER_EXTS:
+                out.append(p.resolve())
+    out.sort()
+    return out
+
+
+def collect_json_files(project_root: Path, ignore_names: Optional[Set[str]] = None) -> List[Path]:
+    """
+    收集普通 JSON 文件。Asset Catalog 的 Contents.json 由 apply_media_renames 单独维护。
+    """
+    root = project_root.resolve()
+    skip = reader.merged_ignore_names(list(ignore_names or []))
+    out: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+        dirnames[:] = [d for d in dirnames if d not in skip and not d.startswith(".") and not d.endswith(".framework")]
+        for fn in filenames:
+            if fn in skip:
+                continue
+            p = Path(dirpath) / fn
+            if p.suffix.lower() not in JSON_EXTS:
+                continue
+            if p.name == "Contents.json" and p.parent.name.endswith(".imageset"):
+                continue
+            out.append(p.resolve())
+    out.sort()
+    return out
+
+
 def load_words_file(path: Path) -> List[str]:
     words: List[str] = []
     for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -98,6 +142,25 @@ def _preserve_scale_suffix(filename: str, new_base: str) -> str:
     if m:
         return f"{new_base}{m.group(2)}{ext}"
     return f"{new_base}{ext}"
+
+
+def _resolve_existing_source(root: Path, rel_path: str, filename: str) -> Tuple[Path, Optional[str]]:
+    """
+    mapping 里的 rel_path 可能来自旧目录结构；原路径不存在时，按文件名做唯一匹配兜底。
+    """
+    p = root / rel_path
+    if p.exists():
+        return p, None
+    matches: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and not d.endswith(".framework")]
+        if filename in filenames:
+            matches.append((Path(dirpath) / filename).resolve())
+            if len(matches) > 1:
+                break
+    if len(matches) == 1:
+        return matches[0], matches[0].relative_to(root).as_posix()
+    return p, None
 
 
 def build_media_rename_plan(
@@ -128,7 +191,7 @@ def build_media_rename_plan(
             continue
         if r.type == "imageset":
             plan.append(RenamePlan(r.name, next_word(), r.type, r.path))
-        elif r.type in MEDIA_FILE_TYPES:
+        elif r.type in RENAMABLE_FILE_TYPES:
             old_file = r.name
             # image 文件保留 @2x/@3x 尾缀
             if r.type == "image":
@@ -157,7 +220,7 @@ def build_media_rename_plan_from_change(
     missing: List[reader.MappingRow] = []
 
     for r in rows:
-        if r.type not in ({"imageset"} | MEDIA_FILE_TYPES):
+        if r.type not in ({"imageset"} | RENAMABLE_FILE_TYPES):
             continue
         if filters and not any(f in r.name for f in filters):
             continue
@@ -181,7 +244,7 @@ def build_media_rename_plan_from_change(
                 base = ch
             new_name = _preserve_scale_suffix(r.name, base)
         else:
-            # mp3/mp4: change 可写“base”或“full.ext”
+            # mp3/mp4/json: change 可写“base”或“full.ext”
             if "." in ch:
                 new_name = ch
             else:
@@ -192,19 +255,33 @@ def build_media_rename_plan_from_change(
     return plan, missing
 
 
-def apply_media_renames(project_root: Path, plan: Sequence[RenamePlan]) -> None:
+def apply_media_renames(project_root: Path, plan: Sequence[RenamePlan]) -> List[str]:
     """
     执行资源重命名 + 同级 Contents.json 更新；imageset 行会重命名 *.imageset 目录。
     """
     root = project_root.resolve()
-    # 1) 先改普通媒体文件
+    logs: List[str] = []
+    # 1) 先改普通媒体/json文件
     for it in plan:
-        if it.typ not in MEDIA_FILE_TYPES:
+        if it.typ not in RENAMABLE_FILE_TYPES:
             continue
-        p = root / it.rel_path
+        p, resolved_rel = _resolve_existing_source(root, it.rel_path, it.old_name)
         if not p.exists():
+            logs.append(f"skip-missing: {it.rel_path}")
             continue
-        p.rename(p.with_name(it.new_name))
+        if resolved_rel:
+            logs.append(f"resolved-moved: {it.rel_path} -> {resolved_rel}")
+        new_path = p.with_name(it.new_name)
+        new_rel = new_path.relative_to(root).as_posix()
+        if new_path.exists():
+            logs.append(f"skip-target-exists: {it.rel_path} -> {new_rel}")
+            continue
+        try:
+            p.rename(new_path)
+            logs.append(f"renamed: {it.rel_path} -> {new_rel}")
+        except OSError as e:
+            logs.append(f"skip-rename-error: {it.rel_path} -> {new_rel} ({e})")
+            continue
 
     # 2) 更新 Contents.json（同级）
     #    key: 目录路径 -> {旧文件名: 新文件名}
@@ -237,7 +314,12 @@ def apply_media_renames(project_root: Path, plan: Sequence[RenamePlan]) -> None:
                     walk(i)
 
         walk(obj)
-        cj.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        cj_rel = cj.relative_to(root).as_posix()
+        try:
+            cj.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            logs.append(f"contents-updated: {cj_rel}")
+        except OSError as e:
+            logs.append(f"skip-contents-error: {cj_rel} ({e})")
 
     # 3) imageset 目录重命名（最后做）
     for it in plan:
@@ -245,10 +327,238 @@ def apply_media_renames(project_root: Path, plan: Sequence[RenamePlan]) -> None:
             continue
         cj = root / it.rel_path
         old_dir = cj.parent
-        if old_dir.name.endswith(".imageset"):
-            new_dir = old_dir.with_name(f"{it.new_name}.imageset")
-            if old_dir.exists():
-                old_dir.rename(new_dir)
+        if not old_dir.name.endswith(".imageset"):
+            logs.append(f"skip-not-imageset-dir: {it.rel_path}")
+            continue
+        old_rel = old_dir.relative_to(root).as_posix()
+        new_dir = old_dir.with_name(f"{it.new_name}.imageset")
+        new_rel = new_dir.relative_to(root).as_posix()
+        if not old_dir.exists():
+            logs.append(f"skip-missing: {old_rel}")
+            continue
+        if new_dir.exists():
+            logs.append(f"skip-target-exists: {old_rel} -> {new_rel}")
+            continue
+        try:
+            old_dir.rename(new_dir)
+            logs.append(f"renamed: {old_rel} -> {new_rel}")
+        except OSError as e:
+            logs.append(f"skip-rename-error: {old_rel} -> {new_rel} ({e})")
+            continue
+
+    return logs
+
+
+def replace_json_resource_refs(
+    project_root: Path,
+    plan: Sequence[RenamePlan],
+    *,
+    ignore_names: Optional[Set[str]] = None,
+    progress_cb: Optional[Callable[[str, int, int, str], None]] = None,
+) -> List[ReplaceLog]:
+    """
+    替换普通 .json 文件里引用到的资源名。按文本替换，尽量保持动画 JSON 等原格式不变。
+    """
+    root = project_root.resolve()
+    resource_map = _interface_builder_resource_map(plan)
+    if not resource_map:
+        return []
+    files = collect_json_files(root, ignore_names=ignore_names)
+    logs: List[ReplaceLog] = []
+    total = len(files)
+    keys = sorted(resource_map.keys(), key=len, reverse=True)
+
+    for idx, p in enumerate(files, start=1):
+        rel = p.relative_to(root).as_posix()
+        if progress_cb:
+            progress_cb("replace-json", idx, total, rel)
+        try:
+            text = p.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        cur = text
+        for old in keys:
+            new = resource_map[old]
+            if old not in cur:
+                continue
+            before = cur
+            cur = cur.replace(old, new)
+            if cur != before:
+                line = before[: before.find(old)].count("\n") + 1
+                logs.append(
+                    ReplaceLog(
+                        file=rel,
+                        line=line,
+                        rule="json-resource",
+                        old_name=old,
+                        new_name=new,
+                        before=old,
+                        after=new,
+                    )
+                )
+        if cur != text:
+            p.write_text(cur, encoding="utf-8")
+    return logs
+
+
+def replace_xcode_resource_file_refs(
+    project_root: Path,
+    plan: Sequence[RenamePlan],
+) -> List[str]:
+    """
+    同步 Xcode project.pbxproj 里的资源文件名引用。
+    主要覆盖 Copy Bundle Resources 中的普通图片/json/mp3/mp4，以及可能出现的 imageset 目录名。
+    """
+    root = project_root.resolve()
+    mapping: Dict[str, str] = {}
+    for it in plan:
+        if it.typ == "imageset":
+            mapping[f"{it.old_name}.imageset"] = f"{it.new_name}.imageset"
+            mapping[it.old_name] = it.new_name
+            continue
+        if it.typ in RENAMABLE_FILE_TYPES:
+            mapping[it.old_name] = it.new_name
+    if not mapping:
+        return []
+
+    keys = sorted(mapping.keys(), key=len, reverse=True)
+    pat = re.compile(r"(?<![A-Za-z0-9_+.-])(" + "|".join(re.escape(k) for k in keys) + r")(?![A-Za-z0-9_+.-])")
+
+    def repl(m: re.Match) -> str:
+        return mapping.get(m.group(1), m.group(1))
+
+    logs: List[str] = []
+    for pbx in root.glob("*.xcodeproj/project.pbxproj"):
+        try:
+            text = pbx.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        new_text, cnt = pat.subn(repl, text)
+        if cnt <= 0 or new_text == text:
+            continue
+        try:
+            pbx.write_text(new_text, encoding="utf-8")
+            logs.append(f"pbxproj-resource-updated: {pbx.relative_to(root).as_posix()} ({cnt} refs)")
+        except OSError as e:
+            logs.append(f"skip-pbxproj-resource-error: {pbx.relative_to(root).as_posix()} ({e})")
+    return logs
+
+
+def _asset_catalog_reference_name(filename: str) -> str:
+    stem = Path(filename).stem
+    m = re.match(r"^(.*?)(@(?:2x|3x))$", stem)
+    if m:
+        return m.group(1)
+    return stem
+
+
+def _interface_builder_resource_map(plan: Sequence[RenamePlan]) -> Dict[str, str]:
+    mapping: Dict[str, str] = {}
+    for it in plan:
+        if it.typ == "imageset":
+            mapping[it.old_name] = it.new_name
+            continue
+        if it.typ == "image":
+            mapping[it.old_name] = it.new_name
+            old_ref = _asset_catalog_reference_name(it.old_name)
+            new_ref = _asset_catalog_reference_name(it.new_name)
+            if old_ref and new_ref:
+                mapping.setdefault(old_ref, new_ref)
+            continue
+        if it.typ in {"mp3", "mp4"}:
+            mapping[it.old_name] = it.new_name
+            old_stem = Path(it.old_name).stem
+            new_stem = Path(it.new_name).stem
+            if old_stem and new_stem:
+                mapping.setdefault(old_stem, new_stem)
+    return mapping
+
+
+_IB_IMAGE_ATTRS = {
+    "image",
+    "highlightedImage",
+    "selectedImage",
+    "backgroundImage",
+    "disabledImage",
+    "focusedImage",
+    "maskImage",
+    "shadowImage",
+    "minimumTrackImage",
+    "maximumTrackImage",
+    "thumbImage",
+    "progressImage",
+    "trackImage",
+    "launchImage",
+    "largeContentImage",
+    "placeholderImage",
+}
+_IB_ATTR_VALUE = re.compile(r'([A-Za-z_:][\w:.-]*\s*=\s*")([^"]+)(")')
+
+
+def replace_interface_builder_resource_refs(
+    project_root: Path,
+    plan: Sequence[RenamePlan],
+    *,
+    ignore_names: Optional[Set[str]] = None,
+    progress_cb: Optional[Callable[[str, int, int, str], None]] = None,
+) -> List[ReplaceLog]:
+    """
+    替换 .storyboard/.xib 中的资源引用。
+    只改常见图片属性，和 <image name="..."> 资源声明，避免误改 customClass 等非资源字段。
+    """
+    root = project_root.resolve()
+    resource_map = _interface_builder_resource_map(plan)
+    if not resource_map:
+        return []
+
+    files = collect_interface_builder_files(root, ignore_names=ignore_names)
+    logs: List[ReplaceLog] = []
+    total = len(files)
+
+    for idx, p in enumerate(files, start=1):
+        rel = p.relative_to(root).as_posix()
+        if progress_cb:
+            progress_cb("replace-ib", idx, total, rel)
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            continue
+
+        changed = False
+        for i, line in enumerate(lines, start=1):
+            is_image_resource_line = "<image " in line
+
+            def repl(m):
+                attr_raw = m.group(1)
+                attr_name = attr_raw.split("=", 1)[0].strip()
+                old = m.group(2)
+                if attr_name not in _IB_IMAGE_ATTRS and not (is_image_resource_line and attr_name == "name"):
+                    return m.group(0)
+                new = resource_map.get(old)
+                if not new:
+                    return m.group(0)
+                logs.append(
+                    ReplaceLog(
+                        file=rel,
+                        line=i,
+                        rule=f"ib:{attr_name}",
+                        old_name=old,
+                        new_name=new,
+                        before=line.strip(),
+                        after=line.replace(m.group(0), f"{m.group(1)}{new}{m.group(3)}").strip(),
+                    )
+                )
+                return f"{m.group(1)}{new}{m.group(3)}"
+
+            new_line = _IB_ATTR_VALUE.sub(repl, line)
+            if new_line != line:
+                lines[i - 1] = new_line
+                changed = True
+
+        if changed:
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return logs
 
 
 def _apply_line_replace(
