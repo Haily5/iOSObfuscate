@@ -15,6 +15,9 @@ mapping_cache.py — 映射表双层缓存（内存 ≈ Redis + SQLite ≈ 持�
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sys
 import sqlite3
 import threading
 from dataclasses import asdict
@@ -42,11 +45,31 @@ KIND_STRING: Kind = "string"
 KIND_CODE: Kind = "code"
 KIND_CONFIG: Kind = "config"
 
-# SQLite 库文件位置（工具目录下 .cache，不提交版本库亦可）
+# SQLite 库文件位置：使用用户可写缓存目录，避免打包 App 在只读 .app 内写入失败。
+def _legacy_sqlite_path() -> Path:
+    return Path(__file__).resolve().parent / ".cache" / "mapping_snapshots.sqlite"
+
+
 def _sqlite_path() -> Path:
-    base = Path(__file__).resolve().parent / ".cache"
+    override = os.environ.get("OBJC_OBFUSCATOR_CACHE_DIR")
+    if override:
+        base = Path(override).expanduser()
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches" / "ObjCObfuscator"
+    else:
+        cache_home = os.environ.get("XDG_CACHE_HOME")
+        base = (Path(cache_home).expanduser() if cache_home else Path.home() / ".cache") / "ObjCObfuscator"
     base.mkdir(parents=True, exist_ok=True)
-    return base / "mapping_snapshots.sqlite"
+    db_path = base / "mapping_snapshots.sqlite"
+
+    legacy_path = _legacy_sqlite_path()
+    if not db_path.exists() and legacy_path.is_file():
+        try:
+            shutil.copy2(legacy_path, db_path)
+        except OSError:
+            pass
+
+    return db_path
 
 
 # 内存：键为 (规范化项目根, kind)，值为快照 dict
@@ -399,10 +422,15 @@ def clear_all_cache_files() -> int:
     _memory = {}
     _active = None
     n = 0
-    p = _sqlite_path()
-    if p.exists():
-        p.unlink()
-        n += 1
+    seen: set[Path] = set()
+    for p in (_sqlite_path(), _legacy_sqlite_path()):
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
+        if p.exists():
+            p.unlink()
+            n += 1
     return n
 
 

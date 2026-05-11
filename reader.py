@@ -225,12 +225,38 @@ class ProjectFileReader:
 
 
 def _candidate_libclang_paths() -> List[str]:
-    """在 macOS 上尝试常见 libclang 位置（Xcode / CLT）。"""
-    paths = [
+    """尝试随 app 携带的 libclang，再回退到 macOS 常见位置。"""
+    paths: List[str] = []
+
+    probe_roots = [
+        Path(sys.executable).resolve().parent,
+        Path(__file__).resolve().parent,
+        Path.cwd(),
+    ]
+    for root in probe_roots:
+        paths.extend(
+            str(p)
+            for p in (
+                root / "libclang.dylib",
+                root / "Resources" / "libclang.dylib",
+                root / "Contents" / "Resources" / "libclang.dylib",
+                root.parent / "Resources" / "libclang.dylib",
+                root.parent / "MacOS" / "libclang.dylib",
+            )
+        )
+
+    paths.extend([
         "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib",
         "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib",
-    ]
-    return [p for p in paths if os.path.isfile(p)]
+    ])
+
+    seen: Set[str] = set()
+    existing: List[str] = []
+    for p in paths:
+        if p not in seen and os.path.isfile(p):
+            seen.add(p)
+            existing.append(p)
+    return existing
 
 
 _LIBCLANG_LOCK = threading.Lock()

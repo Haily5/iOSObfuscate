@@ -1,6 +1,13 @@
 .cache/
 .pycache_tmp
+build/
+dist/
+*.build/
+*.dist/
+*.app/
 
 .venv
+.build-venv
 
 _samples
+venv

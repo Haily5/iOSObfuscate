@@ -19,7 +19,10 @@ wordbank.py — 混淆词库生成
 
 from __future__ import annotations
 
+import os
 import random
+import shutil
+import sys
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -936,11 +939,22 @@ def _pick_unique_words(
 
 def _cache_dir() -> Path:
     """
-    使用仓库根的 .cache 目录（已在 .gitignore 忽略）。
+    使用用户可写缓存目录，避免打包 App 在只读 .app 内写入失败。
     """
-    d = Path(__file__).resolve().parent / ".cache"
+    override = os.environ.get("OBJC_OBFUSCATOR_CACHE_DIR")
+    if override:
+        d = Path(override).expanduser()
+    elif sys.platform == "darwin":
+        d = Path.home() / "Library" / "Caches" / "ObjCObfuscator"
+    else:
+        cache_home = os.environ.get("XDG_CACHE_HOME")
+        d = (Path(cache_home).expanduser() if cache_home else Path.home() / ".cache") / "ObjCObfuscator"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _legacy_cache_dir() -> Path:
+    return Path(__file__).resolve().parent / ".cache"
 
 
 def _wordbank_db_path(project_root: Path) -> Path:
@@ -952,7 +966,38 @@ def _wordbank_db_path(project_root: Path) -> Path:
 
     key = str(project_root.resolve()).encode("utf-8")
     digest = hashlib.sha1(key).hexdigest()[:12]
-    return _cache_dir() / f"wordbank_{digest}.sqlite"
+    db_path = _cache_dir() / f"wordbank_{digest}.sqlite"
+
+    legacy_path = _legacy_cache_dir() / db_path.name
+    if not db_path.exists() and legacy_path.is_file():
+        try:
+            shutil.copy2(legacy_path, db_path)
+        except OSError:
+            pass
+
+    return db_path
+
+
+def clear_all_cache_files() -> int:
+    """
+    清理词库 SQLite 缓存文件，返回删除文件数。
+    """
+    removed = 0
+    seen: Set[Path] = set()
+    for cache_dir in (_cache_dir(), _legacy_cache_dir()):
+        if not cache_dir.exists():
+            continue
+        for p in cache_dir.glob("wordbank_*.sqlite"):
+            rp = p.resolve()
+            if rp in seen:
+                continue
+            seen.add(rp)
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def _connect_wordbank(project_root: Path) -> sqlite3.Connection:
@@ -1161,4 +1206,3 @@ def generate_wordlists(
     )
 
     return out_dir
-

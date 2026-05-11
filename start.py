@@ -218,7 +218,7 @@ def draw_main_menu() -> None:
     )
     table.add_row("8", "文件名混淆 → import + 文件名 + project.pbxproj")
     table.add_row("9", "一键替换 → 依次执行 4/5/6/7/8")
-    table.add_row("0", "清空缓存  →  删除 obf_out + .cache 下全部 sqlite")
+    table.add_row("0", "清空缓存  →  删除 obf_out + 用户缓存 sqlite")
     table.add_row("s", "字符串→16进制 → 全部 @\"…\" 或仅 str.tab 映射；纯 \\x 则跳过")
     table.add_row("i", "插入映射 → 向 code.tab 增加一行（依次询问类型等字段）")
     table.add_row("l", "去除 NSLog → 删除工程中全部 NSLog 调用")
@@ -711,8 +711,25 @@ def flow_rename_media_assets() -> None:
         return
     prefix_filters = [x for x in prefix_input.split() if x]
 
-    # 前缀过滤导致未参与本轮的空 change，自动写为 pass（显式跳过）
     media_types = {"imageset", "image", "mp3", "mp4"}
+    media_targets = [r for r in str_rows if r.type in media_types]
+    matched_targets = [
+        r
+        for r in media_targets
+        if not prefix_filters or any(f in r.name for f in prefix_filters)
+    ]
+    if prefix_filters and not matched_targets:
+        sample_names = ", ".join(r.name for r in media_targets[:10]) or "无媒体资源"
+        log_error(
+            "前缀过滤后没有命中任何媒体资源，已停止且未修改 mapping。\n"
+            f"输入前缀: {' '.join(prefix_filters)}\n"
+            f"媒体资源总数: {len(media_targets)}\n"
+            f"示例资源名: {sample_names}"
+        )
+        return
+
+    # 前缀过滤导致未参与本轮的空 change，自动写为 pass（显式跳过）。
+    # 必须先确认本轮至少命中资源，避免输错前缀时把整份 mapping 意外标记为 pass。
     pass_marked = 0
     if prefix_filters:
         for r in str_rows:
@@ -782,7 +799,7 @@ def flow_rename_media_assets() -> None:
                     return w
             return ""
 
-        targets = [r for r in str_rows if r.type in {"imageset", "image", "mp3", "mp4"} and (not prefix_filters or any(f in r.name for f in prefix_filters))]
+        targets = matched_targets
         have_change = [r for r in targets if (r.change or "").strip()]
         miss_change = [r for r in targets if not (r.change or "").strip()]
 
@@ -832,7 +849,25 @@ def flow_rename_media_assets() -> None:
             log_error("仍有空 change，请先补齐。")
             return
     if not plan:
-        log_error("未生成改名计划（可能是前缀过滤后无匹配）。")
+        active_targets = matched_targets
+        changed_count = sum(
+            1
+            for r in active_targets
+            if (r.change or "").strip() and (r.change or "").strip().lower() != "pass"
+        )
+        pass_count = sum(1 for r in active_targets if (r.change or "").strip().lower() == "pass")
+        empty_count = sum(1 for r in active_targets if not (r.change or "").strip())
+        sample_names = ", ".join(r.name for r in active_targets[:10]) or "无媒体资源"
+        log_error(
+            "未生成改名计划。\n"
+            f"媒体资源总数: {len(media_targets)}\n"
+            f"本轮命中资源数: {len(active_targets)}\n"
+            f"可改名 change 数: {changed_count}\n"
+            f"pass 数: {pass_count}\n"
+            f"空 change 数: {empty_count}\n"
+            f"示例资源名: {sample_names}\n"
+            "请确认已加载带 change 的配置，或不要输入不匹配的前缀。"
+        )
         return
 
     # 全量预览 -> 可手工删除 mapping（change=pass）-> 再执行
@@ -963,6 +998,22 @@ def flow_obfuscate_string_resources() -> None:
         return
     prefix_filters = [x for x in prefix_input.split() if x]
 
+    string_targets = [r for r in str_rows if r.type == "strings"]
+    matched_targets = [
+        r
+        for r in string_targets
+        if not prefix_filters or any(f in r.name for f in prefix_filters)
+    ]
+    if prefix_filters and not matched_targets:
+        sample_names = ", ".join(r.name for r in string_targets[:10]) or "无字符串 key"
+        log_error(
+            "前缀过滤后没有命中任何字符串 key，已停止且未修改 mapping。\n"
+            f"输入前缀: {' '.join(prefix_filters)}\n"
+            f"字符串 key 总数: {len(string_targets)}\n"
+            f"示例 key: {sample_names}"
+        )
+        return
+
     # 前缀过滤未命中的空 change 自动标记 pass，确保一次后不再为空
     pass_marked = 0
     if prefix_filters:
@@ -982,7 +1033,7 @@ def flow_obfuscate_string_resources() -> None:
             console.print(f"[dim]已将 {pass_marked} 条未命中前缀且空 change 的字符串映射标记为 pass。[/dim]")
 
     # 构建字符串映射（只读 str.tab，不用 code.tab 的 string）
-    targets = [r for r in str_rows if r.type == "strings" and (not prefix_filters or any(f in r.name for f in prefix_filters))]
+    targets = matched_targets
     missing = [r for r in targets if not (r.change or "").strip()]
     if missing:
         tmis = Table(title="strings 映射缺少 change")
@@ -1056,7 +1107,7 @@ def flow_obfuscate_string_resources() -> None:
         mapping_cache.save(project_root, mapping_cache.KIND_STRING, str_rows, str_tab, title=str_title or "Resource mapping")
         _sync_config_from_split_mappings(project_root)
         console.print("[green]已生成并回写 strings 的 change。[/green]")
-        targets = [r for r in str_rows if r.type == "strings" and (not prefix_filters or any(f in r.name for f in prefix_filters))]
+        targets = matched_targets
 
     # 全量预览 -> 可手工删除 mapping（change=pass）-> 再执行
     if not _preview_and_prune_mapping_rows(
@@ -1071,10 +1122,19 @@ def flow_obfuscate_string_resources() -> None:
         prefix_filters=prefix_filters,
     ):
         return
-    targets = [r for r in str_rows if r.type == "strings" and (not prefix_filters or any(f in r.name for f in prefix_filters))]
+    targets = matched_targets
     symbol_map = {r.name: r.change for r in targets if (r.change or "").strip().lower() != "pass"}
     if not symbol_map:
-        log_error("无可替换项（可能都被设为 pass）。")
+        pass_count = sum(1 for r in targets if (r.change or "").strip().lower() == "pass")
+        empty_count = sum(1 for r in targets if not (r.change or "").strip())
+        log_error(
+            "无可替换项。\n"
+            f"字符串 key 总数: {len(string_targets)}\n"
+            f"本轮命中 key 数: {len(targets)}\n"
+            f"pass 数: {pass_count}\n"
+            f"空 change 数: {empty_count}\n"
+            "请确认已加载带 change 的配置，或不要输入不匹配的前缀。"
+        )
         return
 
     # 先回写原始 .strings 文件 key
@@ -1256,6 +1316,22 @@ def flow_string_literals_to_hex() -> None:
         return
     prefix_filters = [x for x in prefix_input.split() if x]
 
+    string_targets = [r for r in str_rows if r.type == "strings"]
+    matched_targets = [
+        r
+        for r in string_targets
+        if not prefix_filters or any(f in r.name for f in prefix_filters)
+    ]
+    if prefix_filters and not matched_targets:
+        sample_names = ", ".join(r.name for r in string_targets[:10]) or "无字符串 key"
+        log_error(
+            "前缀过滤后没有命中任何字符串 key，已停止且未修改 mapping。\n"
+            f"输入前缀: {' '.join(prefix_filters)}\n"
+            f"字符串 key 总数: {len(string_targets)}\n"
+            f"示例 key: {sample_names}"
+        )
+        return
+
     pass_marked = 0
     if prefix_filters:
         for r in str_rows:
@@ -1273,7 +1349,7 @@ def flow_string_literals_to_hex() -> None:
             _sync_config_from_split_mappings(project_root)
             console.print(f"[dim]已将 {pass_marked} 条未命中前缀且空 change 的字符串映射标记为 pass。[/dim]")
 
-    targets = [r for r in str_rows if r.type == "strings" and (not prefix_filters or any(f in r.name for f in prefix_filters))]
+    targets = matched_targets
     missing = [r for r in targets if not (r.change or "").strip()]
     if missing:
         log_error("存在 change 为空的 strings 项。请先在菜单 6 或菜单 c 中补齐 change。")
@@ -1291,10 +1367,19 @@ def flow_string_literals_to_hex() -> None:
         prefix_filters=prefix_filters,
     ):
         return
-    targets = [r for r in str_rows if r.type == "strings" and (not prefix_filters or any(f in r.name for f in prefix_filters))]
+    targets = matched_targets
     symbol_map = {r.name: r.change for r in targets if (r.change or "").strip().lower() != "pass"}
     if not symbol_map:
-        log_error("无可处理项（可能都被设为 pass）。")
+        pass_count = sum(1 for r in targets if (r.change or "").strip().lower() == "pass")
+        empty_count = sum(1 for r in targets if not (r.change or "").strip())
+        log_error(
+            "无可处理项。\n"
+            f"字符串 key 总数: {len(string_targets)}\n"
+            f"本轮命中 key 数: {len(targets)}\n"
+            f"pass 数: {pass_count}\n"
+            f"空 change 数: {empty_count}\n"
+            "请确认已加载带 change 的配置，或不要输入不匹配的前缀。"
+        )
         return
 
     code_files_total = len(media_renamer.collect_code_files(project_root))
@@ -1489,6 +1574,32 @@ def flow_obfuscate_code_symbols() -> None:
     if ignore is None:
         return
 
+    code_target_types = {
+        "class",
+        "interface",
+        "method",
+        "property",
+        "protocol",
+        "enum",
+        "typedef",
+        "string",
+    }
+    code_targets = [r for r in rows if r.type in code_target_types]
+    matched_targets = [
+        r
+        for r in code_targets
+        if not prefix_filters or code_obfuscator._row_matches_prefix_filters(r, prefix_filters)
+    ]
+    if prefix_filters and not matched_targets:
+        sample_names = ", ".join(r.name for r in code_targets[:10]) or "无代码符号"
+        log_error(
+            "前缀过滤后没有命中任何代码符号，已停止且未修改 mapping。\n"
+            f"输入前缀: {' '.join(prefix_filters)}\n"
+            f"代码符号总数: {len(code_targets)}\n"
+            f"示例符号: {sample_names}"
+        )
+        return
+
     class_words, method_words, prop_words, string_words = _load_wordbank_triplet(project_root)
     generated, marked_pass = code_obfuscator.fill_change_for_symbol_rows(
         rows,
@@ -1510,16 +1621,6 @@ def flow_obfuscate_code_symbols() -> None:
         _sync_config_from_split_mappings(project_root)
         console.print(f"[dim]已统一 {unified} 条同名非类映射的 change（并写回 code.tab）。[/dim]")
 
-    code_target_types = {
-        "class",
-        "interface",
-        "method",
-        "property",
-        "protocol",
-        "enum",
-        "typedef",
-        "string",
-    }
     if not _preview_and_prune_mapping_rows(
         project_root,
         kind=mapping_cache.KIND_CODE,
@@ -1588,9 +1689,25 @@ def flow_rename_code_files() -> None:
     if ignore is None:
         return
 
+    class_targets = [r for r in rows if r.type in {"class", "interface"}]
+    matched_targets = [
+        r
+        for r in class_targets
+        if not prefix_filters or any(f in r.name for f in prefix_filters)
+    ]
+    if prefix_filters and not matched_targets:
+        sample_names = ", ".join(r.name for r in class_targets[:10]) or "无 class/interface"
+        log_error(
+            "前缀过滤后没有命中任何 class/interface，已停止且未修改 mapping。\n"
+            f"输入前缀: {' '.join(prefix_filters)}\n"
+            f"class/interface 总数: {len(class_targets)}\n"
+            f"示例名称: {sample_names}"
+        )
+        return
+
     class_words, _, _, _ = _load_wordbank_triplet(project_root)
     # 填充 class/interface 的空 change
-    dummy_rows = [r for r in rows if r.type in {"class", "interface"}]
+    dummy_rows = class_targets
     used = {r.change for r in rows if (r.change or "").strip() and r.change.lower() != "pass"}
     it = iter(class_words)
     for r in dummy_rows:
@@ -1623,7 +1740,16 @@ def flow_rename_code_files() -> None:
 
     file_map = code_obfuscator.plan_code_file_renames(rows, prefix_filters=prefix_filters)
     if not file_map:
-        log_error("无可替换文件名（可能都被设为 pass 或不匹配前缀）。")
+        pass_count = sum(1 for r in matched_targets if (r.change or "").strip().lower() == "pass")
+        empty_count = sum(1 for r in matched_targets if not (r.change or "").strip())
+        log_error(
+            "无可替换文件名。\n"
+            f"class/interface 总数: {len(class_targets)}\n"
+            f"本轮命中数: {len(matched_targets)}\n"
+            f"pass 数: {pass_count}\n"
+            f"空 change 数: {empty_count}\n"
+            "请确认已加载带 change 的配置，或不要输入不匹配的前缀。"
+        )
         return
 
     logs = code_obfuscator.apply_code_file_renames(project_root, file_map, ignore_names=ignore if ignore else None)
@@ -1865,15 +1991,8 @@ def flow_clear_all_outputs_and_sqlite() -> None:
     # mapping_cache 的 sqlite
     removed += mapping_cache.clear_all_cache_files()
 
-    # 词库 sqlite（.cache/wordbank_*.sqlite）也清理
-    cache_dir = Path(__file__).resolve().parent / ".cache"
-    if cache_dir.exists():
-        for p in cache_dir.glob("*.sqlite"):
-            try:
-                p.unlink()
-                removed += 1
-            except OSError:
-                pass
+    # 词库 sqlite 也清理（含旧版工具目录 .cache 与新版用户缓存目录）
+    removed += wordbank.clear_all_cache_files()
 
     console.print(
         Panel.fit(
