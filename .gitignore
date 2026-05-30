@@ -11,3 +11,4 @@ dist/
 
 _samples
 venv
+.DS_Store

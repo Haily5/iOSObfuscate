@@ -988,6 +988,7 @@ def scan_code(
 
     scanner = ClangCodeScanner(project_root, libclang=libclang)
     all_rows: List[MappingRow] = []
+    rels = [reader.relative_posix(p) for p in paths]
 
     def line_fn(i: int, rel: str) -> None:
         abs_p = project_root / rel
@@ -995,7 +996,6 @@ def scan_code(
         all_rows.extend(file_rows)
         render_code_file_line(console, i, len(paths), rel, len(file_rows))
 
-    rels = [reader.relative_posix(p) for p in paths]
     run_with_progress(console, rels, "libclang 解析", line_fn)
 
     dedupe_accessor_methods_vs_property_rows(all_rows)

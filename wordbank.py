@@ -923,12 +923,69 @@ def _pick_unique_words(
     if len(out) < target_count:
         # 极端情况下（池太小或排除太多）用序号补齐，保证可用且不重复且不命中 exclude
         i = 0
+        seed = out[0] if out else formatter([token_pool[0] if token_pool else "word"])
         while len(out) < target_count:
-            w = f"{out[len(out) % max(1, len(out))]}{i}"
+            base = out[len(out) % len(out)] if out else seed
+            w = f"{base}{i}"
             if w not in seen and w not in banned:
                 seen.add(w)
                 out.append(w)
             i += 1
+    return out
+
+
+def _make_unique_after_prefix(
+    rng: random.Random,
+    words: Sequence[str],
+    target_count: int,
+    min_tokens: int,
+    max_tokens: int,
+    token_pool: Sequence[str],
+    formatter,
+    prefixer,
+    global_banned: Set[str],
+) -> List[str]:
+    """
+    前缀应用后做全局去重，并补齐到目标数量。
+    """
+    out: List[str] = []
+    local_seen: Set[str] = set()
+
+    def add(w: str) -> bool:
+        if not w or w in local_seen or w in global_banned:
+            return False
+        local_seen.add(w)
+        out.append(w)
+        return True
+
+    for w in words:
+        add(w)
+
+    attempts = 0
+    max_attempts = target_count * 400
+    while len(out) < target_count and attempts < max_attempts:
+        attempts += 1
+        candidate = prefixer(
+            _pick_unique_words(
+                rng,
+                1,
+                min_tokens,
+                max_tokens,
+                token_pool,
+                formatter,
+                exclude=global_banned | local_seen,
+            )
+        )[0]
+        add(candidate)
+
+    i = 0
+    seed = out[0] if out else prefixer(["word"])[0]
+    while len(out) < target_count:
+        candidate = f"{seed}{i}"
+        add(candidate)
+        i += 1
+
+    global_banned.update(out)
     return out
 
 
@@ -1123,26 +1180,86 @@ def generate_wordlists(
     used_method = load_used_words(project_root, "method") if avoid_reuse_across_runs else set()
     used_property = load_used_words(project_root, "property") if avoid_reuse_across_runs else set()
     used_string = load_used_words(project_root, "string") if avoid_reuse_across_runs else set()
+    global_used: Set[str] = set()
+    if avoid_reuse_across_runs:
+        global_used.update(used_img)
+        global_used.update(used_class)
+        global_used.update(used_method)
+        global_used.update(used_property)
+        global_used.update(used_string)
 
-    img_words = _pick_unique_words(rng, count_img, 2, 5, lower_pool, _snake, exclude=used_img)
-    class_words = _pick_unique_words(
-        rng, count_class, 1, 3, title_pool, lambda ts: _camel(ts, True), exclude=used_class
-    )
-    method_words = _pick_unique_words(
-        rng, count_method, 3, 6, lower_pool, lambda ts: _camel(ts, False), exclude=used_method
-    )
-    property_words = _pick_unique_words(
-        rng, count_property, 2, 5, lower_pool, lambda ts: _camel(ts, False), exclude=used_property
-    )
-    string_words = _pick_unique_words(
-        rng, count_string, 2, 5, lower_pool, lambda ts: _camel(ts, False), exclude=used_string
+    img_words_raw = _pick_unique_words(rng, count_img, 2, 5, lower_pool, _snake, exclude=global_used)
+    img_words = _make_unique_after_prefix(
+        rng,
+        _apply_prefix_img(img_words_raw, prefix_img),
+        count_img,
+        2,
+        5,
+        lower_pool,
+        _snake,
+        lambda words: _apply_prefix_img(words, prefix_img),
+        global_used,
     )
 
-    img_words = _apply_prefix_img(img_words, prefix_img)
-    class_words = _apply_prefix_class(class_words, prefix_class)
-    method_words = _apply_prefix_camel(method_words, prefix_method)
-    property_words = _apply_prefix_camel(property_words, prefix_property)
-    string_words = _apply_prefix_camel(string_words, prefix_string)
+    class_words_raw = _pick_unique_words(
+        rng, count_class, 1, 3, title_pool, lambda ts: _camel(ts, True), exclude=global_used
+    )
+    class_words = _make_unique_after_prefix(
+        rng,
+        _apply_prefix_class(class_words_raw, prefix_class),
+        count_class,
+        1,
+        3,
+        title_pool,
+        lambda ts: _camel(ts, True),
+        lambda words: _apply_prefix_class(words, prefix_class),
+        global_used,
+    )
+
+    method_words_raw = _pick_unique_words(
+        rng, count_method, 3, 6, lower_pool, lambda ts: _camel(ts, False), exclude=global_used
+    )
+    method_words = _make_unique_after_prefix(
+        rng,
+        _apply_prefix_camel(method_words_raw, prefix_method),
+        count_method,
+        3,
+        6,
+        lower_pool,
+        lambda ts: _camel(ts, False),
+        lambda words: _apply_prefix_camel(words, prefix_method),
+        global_used,
+    )
+
+    property_words_raw = _pick_unique_words(
+        rng, count_property, 2, 5, lower_pool, lambda ts: _camel(ts, False), exclude=global_used
+    )
+    property_words = _make_unique_after_prefix(
+        rng,
+        _apply_prefix_camel(property_words_raw, prefix_property),
+        count_property,
+        2,
+        5,
+        lower_pool,
+        lambda ts: _camel(ts, False),
+        lambda words: _apply_prefix_camel(words, prefix_property),
+        global_used,
+    )
+
+    string_words_raw = _pick_unique_words(
+        rng, count_string, 2, 5, lower_pool, lambda ts: _camel(ts, False), exclude=global_used
+    )
+    string_words = _make_unique_after_prefix(
+        rng,
+        _apply_prefix_camel(string_words_raw, prefix_string),
+        count_string,
+        2,
+        5,
+        lower_pool,
+        lambda ts: _camel(ts, False),
+        lambda words: _apply_prefix_camel(words, prefix_string),
+        global_used,
+    )
 
     # 写文件（每行一个词，不重复）；文件头注释标明词库类型
     def _write_with_header(path: Path, kind: str, words: Sequence[str]) -> None:

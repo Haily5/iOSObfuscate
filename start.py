@@ -193,6 +193,7 @@ def show_root_help() -> None:
 | `l` | 去除全部 NSLog（正则定位 + 括号配对） |
 | `c` | mapping 查询（按混淆后名字反查原始信息） |
 | `i` | 插入一条 code 映射（写入 code.tab + 数据库） |
+| `r` | 删除 Assets.xcassets 下没有任何文件的空目录 |
 | `q` | **退出**程序（仅在根菜单有效） |
 
 在子流程中输入 `q` 可返回本菜单。
@@ -221,6 +222,7 @@ def draw_main_menu() -> None:
     table.add_row("0", "清空缓存  →  删除 obf_out + 用户缓存 sqlite")
     table.add_row("s", "字符串→16进制 → 全部 @\"…\" 或仅 str.tab 映射；纯 \\x 则跳过")
     table.add_row("i", "插入映射 → 向 code.tab 增加一行（依次询问类型等字段）")
+    table.add_row("r", "清理空资源目录 → 删除 Assets.xcassets 下无文件空文件夹")
     table.add_row("l", "去除 NSLog → 删除工程中全部 NSLog 调用")
     table.add_row("c", "mapping查询 → 输入混淆后名字，反查混淆前信息")
     table.add_row("h", "显示帮助")
@@ -298,6 +300,59 @@ def _merge_changes_onto_current_rows(
             new_missing.append(r)
 
     return applied, new_missing
+
+
+def _sync_string_changes_by_key(rows: List[reader.MappingRow], names: Optional[Set[str]] = None) -> int:
+    """
+    strings key 是全语言共享的一套 key；同名 key 必须使用同一个 change。
+    返回被同步修改的行数。
+    """
+    chosen: Dict[str, str] = {}
+    for r in rows:
+        if r.type != "strings":
+            continue
+        if names is not None and r.name not in names:
+            continue
+        ch = (r.change or "").strip()
+        if not ch:
+            continue
+        if r.name not in chosen:
+            chosen[r.name] = ch
+        elif chosen[r.name].lower() == "pass" and ch.lower() != "pass":
+            chosen[r.name] = ch
+
+    changed = 0
+    for r in rows:
+        if r.type != "strings":
+            continue
+        if names is not None and r.name not in names:
+            continue
+        ch = chosen.get(r.name)
+        if ch is not None and (r.change or "").strip() != ch:
+            r.change = ch
+            changed += 1
+    return changed
+
+
+def _propagate_string_pass_by_key(rows: List[reader.MappingRow], names: Optional[Set[str]] = None) -> int:
+    """若同名 strings key 任意一行被标记 pass，则所有语言对应 key 都标记 pass。"""
+    pass_names: Set[str] = set()
+    for r in rows:
+        if r.type != "strings":
+            continue
+        if names is not None and r.name not in names:
+            continue
+        if (r.change or "").strip().lower() == "pass":
+            pass_names.add(r.name)
+
+    changed = 0
+    for r in rows:
+        if r.type != "strings" or r.name not in pass_names:
+            continue
+        if (r.change or "").strip().lower() != "pass":
+            r.change = "pass"
+            changed += 1
+    return changed
 
 
 def _print_new_mapping_rows(title: str, rows: Sequence[reader.MappingRow]) -> None:
@@ -1127,8 +1182,10 @@ def flow_rename_media_assets() -> None:
         console.print(f"[dim]{lg}[/dim]")
 
     # 先替换图片/音视频资源名：落到代码、storyboard/xib、json。
-    symbol_map_all = {it.old_name: it.new_name for it in non_json_done_plan}
-    symbol_map_image_calls = {it.old_name: it.new_name for it in non_json_done_plan if it.typ in {"imageset", "image"}}
+    symbol_map_all = media_renamer.build_resource_reference_map(non_json_done_plan)
+    symbol_map_image_calls = media_renamer.build_resource_reference_map(
+        [it for it in non_json_done_plan if it.typ in {"imageset", "image"}]
+    )
 
     ib_files_total = len(media_renamer.collect_interface_builder_files(project_root))
     with Progress(
@@ -1376,6 +1433,13 @@ def flow_obfuscate_string_resources() -> None:
             f"示例 key: {sample_names}"
         )
         return
+    matched_names = {r.name for r in matched_targets}
+    synced = _sync_string_changes_by_key(str_rows, matched_names)
+    if synced:
+        reader.write_mapping_tab(str_tab, str_rows, title=str_title or "String mapping")
+        mapping_cache.save(project_root, mapping_cache.KIND_STRING, str_rows, str_tab, title=str_title or "String mapping")
+        _sync_config_from_split_mappings(project_root)
+        console.print(f"[dim]已按 strings key 同步 {synced} 条多语言重复 mapping 的 change。[/dim]")
 
     # 前缀过滤未命中的空 change 自动标记 pass，确保一次后不再为空
     pass_marked = 0
@@ -1415,17 +1479,17 @@ def flow_obfuscate_string_resources() -> None:
         if opt == "q":
             return
 
-        wb_file = project_root / "obf_out" / "img_words.txt"
+        wb_file = project_root / "obf_out" / "string_words.txt"
         if not wb_file.is_file():
             ans = console.input(
-                "[bold cyan]未找到词库。回车=立即生成；输入词库目录或 img_words.txt 路径：[/bold cyan] "
+                "[bold cyan]未找到词库。回车=立即生成；输入词库目录或 string_words.txt 路径：[/bold cyan] "
             ).strip()
             ans = normalize_path_string(ans)
             if ans == "":
                 wordbank.generate_wordlists(project_root)
             else:
                 p = Path(ans).expanduser().resolve()
-                wb_file = p / "img_words.txt" if p.is_dir() else p
+                wb_file = p / "string_words.txt" if p.is_dir() else p
         if not wb_file.is_file():
             log_error(f"词库不存在：{wb_file}")
             return
@@ -1438,36 +1502,46 @@ def flow_obfuscate_string_resources() -> None:
                     return w
             return ""
 
-        have_change = [r for r in targets if (r.change or "").strip()]
-        miss_change = [r for r in targets if not (r.change or "").strip()]
+        by_name_first: Dict[str, reader.MappingRow] = {}
+        for r in targets:
+            by_name_first.setdefault(r.name, r)
+        have_change_names = {
+            r.name for r in targets if (r.change or "").strip()
+        }
+        miss_change_names = [
+            name for name, r in by_name_first.items() if not (r.change or "").strip()
+        ]
         if opt == "r":
-            if have_change:
+            if have_change_names:
                 log_error("存在已生成 change，禁止重新生成覆盖。可用 g/s 仅填充空项，或去菜单c手工改。")
                 return
-            miss_change = targets
+            miss_change_names = list(by_name_first.keys())
         elif opt == "s":
             t1 = Table(title="可单个生成的空change条目(strings)")
             t1.add_column("#", justify="right", style="dim")
             t1.add_column("name", style="yellow")
             t1.add_column("path", style="dim")
-            for i, r in enumerate(miss_change, start=1):
+            miss_rows = [by_name_first[name] for name in miss_change_names]
+            for i, r in enumerate(miss_rows, start=1):
                 t1.add_row(str(i), r.name, r.path)
             console.print(t1)
             pick = console.input("[bold cyan]输入编号：[/bold cyan] ").strip()
-            if not pick.isdigit() or not (1 <= int(pick) <= len(miss_change)):
+            if not pick.isdigit() or not (1 <= int(pick) <= len(miss_rows)):
                 log_error("编号无效。")
                 return
-            miss_change = [miss_change[int(pick) - 1]]
+            miss_change_names = [miss_rows[int(pick) - 1].name]
         elif opt != "g":
             log_error("无效选项。")
             return
 
-        for r in miss_change:
+        for name in miss_change_names:
             w = _next_word()
             if not w:
                 log_error("词库不足，无法生成更多 change。")
                 return
-            r.change = w
+            for r in str_rows:
+                if r.type == "strings" and r.name == name:
+                    r.change = w
         reader.write_mapping_tab(str_tab, str_rows, title=str_title or "Resource mapping")
         mapping_cache.save(project_root, mapping_cache.KIND_STRING, str_rows, str_tab, title=str_title or "Resource mapping")
         _sync_config_from_split_mappings(project_root)
@@ -1487,6 +1561,15 @@ def flow_obfuscate_string_resources() -> None:
         prefix_filters=prefix_filters,
     ):
         return
+    pass_synced = _propagate_string_pass_by_key(str_rows, matched_names)
+    change_synced = _sync_string_changes_by_key(str_rows, matched_names)
+    if pass_synced or change_synced:
+        reader.write_mapping_tab(str_tab, str_rows, title=str_title or "String mapping")
+        mapping_cache.save(project_root, mapping_cache.KIND_STRING, str_rows, str_tab, title=str_title or "String mapping")
+        _sync_config_from_split_mappings(project_root)
+        console.print(
+            f"[dim]已按 strings key 同步多语言 mapping：pass {pass_synced} 条，change {change_synced} 条。[/dim]"
+        )
     targets = matched_targets
     symbol_map = {r.name: r.change for r in targets if (r.change or "").strip().lower() != "pass"}
     if not symbol_map:
@@ -1936,8 +2019,14 @@ def _filter_plan_by_rename_logs(
 
     out: List[media_renamer.RenamePlan] = []
     for it in plan:
-        new_rel = (root / it.rel_path).with_name(it.new_name).relative_to(root).as_posix()
-        if new_rel in ok_new_rels or it.new_name in ok_new_names or (root / new_rel).exists():
+        old_path = root / it.rel_path
+        if it.typ == "imageset":
+            new_path = old_path.parent.with_name(f"{it.new_name}.imageset")
+        else:
+            new_path = old_path.with_name(it.new_name)
+        new_rel = new_path.relative_to(root).as_posix()
+        ok_names = {it.new_name, new_path.name}
+        if new_rel in ok_new_rels or ok_names.intersection(ok_new_names) or new_path.exists():
             out.append(it)
     return out
 
@@ -2253,6 +2342,14 @@ def flow_one_click_all() -> None:
         )
         _sync_config_from_split_mappings(project_root)
         console.print(f"[dim]已统一 {unified_code} 条同名非类映射的 change（并写回 code.tab）。[/dim]")
+    unified_string = _sync_string_changes_by_key(string_rows)
+    if unified_string > 0:
+        reader.write_mapping_tab(string_loaded[1], string_rows, title=string_loaded[3] or "String mapping")
+        mapping_cache.save(
+            project_root, mapping_cache.KIND_STRING, string_rows, string_loaded[1], title=string_loaded[3] or "String mapping"
+        )
+        _sync_config_from_split_mappings(project_root)
+        console.print(f"[dim]已按 strings key 统一 {unified_string} 条多语言 mapping 的 change。[/dim]")
 
     # 一键执行前：统一全量预览，可手工删项（change -> pass）
     if not _preview_and_prune_mapping_rows(
@@ -2277,6 +2374,17 @@ def flow_one_click_all() -> None:
         show_hex_preview=False,
     ):
         return
+    pass_synced = _propagate_string_pass_by_key(string_rows)
+    change_synced = _sync_string_changes_by_key(string_rows)
+    if pass_synced or change_synced:
+        reader.write_mapping_tab(string_loaded[1], string_rows, title=string_loaded[3] or "String mapping")
+        mapping_cache.save(
+            project_root, mapping_cache.KIND_STRING, string_rows, string_loaded[1], title=string_loaded[3] or "String mapping"
+        )
+        _sync_config_from_split_mappings(project_root)
+        console.print(
+            f"[dim]已按 strings key 同步一键 string mapping：pass {pass_synced} 条，change {change_synced} 条。[/dim]"
+        )
     if not _preview_and_prune_mapping_rows(
         project_root,
         kind=mapping_cache.KIND_CODE,
@@ -2313,8 +2421,10 @@ def flow_one_click_all() -> None:
     media_renamer.replace_json_resource_refs(project_root, non_json_done_plan)
     media_renamer.replace_media_code_refs_combined(
         project_root,
-        symbol_map_image_calls={it.old_name: it.new_name for it in non_json_done_plan if it.typ in {"imageset", "image"}},
-        symbol_map_all={it.old_name: it.new_name for it in non_json_done_plan},
+        symbol_map_image_calls=media_renamer.build_resource_reference_map(
+            [it for it in non_json_done_plan if it.typ in {"imageset", "image"}]
+        ),
+        symbol_map_all=media_renamer.build_resource_reference_map(non_json_done_plan),
         extra_macros=[],
     )
     json_rename_logs = media_renamer.apply_media_renames(project_root, json_plan)
@@ -2495,6 +2605,73 @@ def flow_clear_all_outputs_and_sqlite() -> None:
     )
 
 
+def flow_remove_empty_asset_dirs() -> None:
+    """
+    菜单 r：删除 *.xcassets 下没有任何文件的空目录。
+    """
+    log_banner_sub("ⓡ 清理空资源目录")
+    project_root = ask_project_root()
+    if project_root is None:
+        console.print("[dim]已返回主菜单。[/dim]")
+        return
+    if not project_root.is_dir():
+        log_error(f"目录不存在或不是文件夹：{project_root}")
+        return
+
+    asset_roots = sorted(p for p in project_root.rglob("*.xcassets") if p.is_dir())
+    if not asset_roots:
+        log_error("未找到 *.xcassets 目录。")
+        return
+
+    removed: List[Path] = []
+    errors: List[Tuple[Path, str]] = []
+    for asset_root in asset_roots:
+        dirs = sorted(
+            (p for p in asset_root.rglob("*") if p.is_dir()),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        )
+        for d in dirs:
+            try:
+                if any(d.iterdir()):
+                    continue
+                d.rmdir()
+                removed.append(d)
+            except OSError as e:
+                errors.append((d, str(e)))
+
+    if removed:
+        table = Table(title="已删除的空资源目录")
+        table.add_column("#", justify="right", style="dim")
+        table.add_column("path", style="yellow")
+        for idx, p in enumerate(removed[:300], start=1):
+            table.add_row(str(idx), p.relative_to(project_root).as_posix())
+        if len(removed) > 300:
+            table.add_row("...", f"... 共 {len(removed)} 条，仅展示前 300 条")
+        console.print(table)
+
+    if errors:
+        table = Table(title="删除失败的空资源目录")
+        table.add_column("path", style="yellow")
+        table.add_column("error", style="red")
+        for p, err in errors[:100]:
+            table.add_row(p.relative_to(project_root).as_posix(), err)
+        if len(errors) > 100:
+            table.add_row("...", f"... 共 {len(errors)} 条")
+        console.print(table)
+
+    console.print(
+        Panel.fit(
+            f"[bold green]空资源目录清理完成[/bold green]\n"
+            f"扫描 xcassets: [white]{len(asset_roots)}[/white]\n"
+            f"删除目录: [white]{len(removed)}[/white]\n"
+            f"失败目录: [white]{len(errors)}[/white]",
+            title="清理结果",
+            border_style="green",
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # 根菜单循环
 # ---------------------------------------------------------------------------
@@ -2505,7 +2682,7 @@ def menu_root() -> None:
     while True:
         draw_main_menu()
         choice = console.input(
-            "[bold green]请选择 [0/1/2/3/4/5/6/s/7/8/9/i/l/c/h/q][/bold green] "
+            "[bold green]请选择 [0/1/2/3/4/5/6/s/7/8/9/i/r/l/c/h/q][/bold green] "
         ).strip().lower()
 
         if choice == "q":
@@ -2556,8 +2733,11 @@ def menu_root() -> None:
         if choice == "i":
             flow_insert_code_mapping_row()
             continue
+        if choice == "r":
+            flow_remove_empty_asset_dirs()
+            continue
 
-        console.print("[yellow]无效输入，请输入 0、1、2、3、4、5、6、s、7、8、9、i、log、c、h 或 q。[/yellow]")
+        console.print("[yellow]无效输入，请输入 0、1、2、3、4、5、6、s、7、8、9、i、r、l、c、h 或 q。[/yellow]")
 
 
 def main() -> None:

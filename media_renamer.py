@@ -474,6 +474,14 @@ def _interface_builder_resource_map(plan: Sequence[RenamePlan]) -> Dict[str, str
     return mapping
 
 
+def build_resource_reference_map(plan: Sequence[RenamePlan]) -> Dict[str, str]:
+    """
+    构建代码/IB/JSON 中可能出现的资源引用名映射。
+    图片文件会同时覆盖完整文件名和不带扩展名、去 @2x/@3x 的引用名。
+    """
+    return _interface_builder_resource_map(plan)
+
+
 _IB_IMAGE_ATTRS = {
     "image",
     "highlightedImage",
